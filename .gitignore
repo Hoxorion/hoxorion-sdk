@@ -1,0 +1,9 @@
+# Build output. Cargo normally writes to the workspace root, but running cargo from
+# inside this crate creates a target/ here instead — and this crate is its own git
+# repository, so without this rule that build dir becomes untracked noise in its status.
+target/
+**/*.rs.bk
+
+# A library: the lock file belongs to whoever BUILDS it, not to this package. Pinning it
+# here would only pin our own test runs, and would conflict on every dependency bump.
+Cargo.lock

@@ -1,0 +1,13 @@
+[package]
+name = "hoxorion-sdk"
+authors = ["NullSablex and the Hoxorion contributors"]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# The plugin SDK + ABI contract. Plugin authors depend on this (pure Rust);
+# the server (hoxorion-pawn) references the same ABI types so both sides agree.
+[dependencies]
+# The macros that generate a plugin's `extern "C"` exports. Re-exported through the
+# prelude, so an author imports one thing.
+hoxorion-macros = { path = "macros" }

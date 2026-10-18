@@ -1,0 +1,25 @@
+[package]
+name = "hoxorion-macros"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["NullSablex and the Hoxorion contributors"]
+
+# Part of hoxorion-sdk, not a crate anyone depends on directly.
+#
+# It is separate ONLY because Rust requires it: a `proc-macro = true` crate can export
+# proc macros and nothing else — no types, no traits, no `safe.rs`. So the macros cannot
+# physically live in the same package as the SDK they belong to. Hence the nesting: the
+# directory says what the manifest cannot.
+#
+# A plugin author writes `hoxorion-sdk` in their Cargo.toml and `use
+# hoxorion_sdk::prelude::*` in their code. This name never appears in either.
+#
+# Build-time only: none of syn/quote ends up in a plugin's binary.
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
