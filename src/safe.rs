@@ -398,10 +398,15 @@ pub mod log {
     }
 
     /// Reads a C string the host handed back, for completeness.
-    pub fn from_c(s: *const core::ffi::c_char) -> Option<String> {
+    ///
+    /// # Safety
+    ///
+    /// `s` is null or points to a NUL-terminated string that stays valid for the call.
+    pub unsafe fn from_c(s: *const core::ffi::c_char) -> Option<String> {
         if s.is_null() {
             return None;
         }
+        // SAFETY: not null, and the caller guarantees the rest.
         unsafe { CStr::from_ptr(s) }.to_str().ok().map(str::to_owned)
     }
 }
@@ -436,7 +441,7 @@ mod tests {
     /// Builds a params block the way the AMX does: [size_in_bytes, arg, arg, …].
     fn params(args: &[Cell]) -> Vec<Cell> {
         let mut v = Vec::with_capacity(args.len() + 1);
-        v.push((args.len() * core::mem::size_of::<Cell>()) as Cell);
+        v.push(std::mem::size_of_val(args) as Cell);
         v.extend_from_slice(args);
         v
     }
