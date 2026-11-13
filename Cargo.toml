@@ -1,8 +1,8 @@
 [package]
 name = "hoxorion-sdk"
-authors = ["NullSablex and the Hoxorion contributors"]
 version = "0.1.0"
 edition = "2024"
+authors = ["NullSablex and the Hoxorion contributors"]
 license = "Apache-2.0"
 
 # The plugin SDK + ABI contract. Plugin authors depend on this (pure Rust);
