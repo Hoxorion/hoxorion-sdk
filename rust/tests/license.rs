@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 const LICENSE: &str = "Apache-2.0";
 const HOLDERS: &str = "NullSablex and the Hoxorion contributors";
-/// Files written by hand: Rust, and Pawn scripts and includes.
-const SOURCES: [&str; 3] = ["rs", "pwn", "inc"];
+/// Files written by hand: Rust, C and C++, and Pawn scripts and includes.
+const SOURCES: [&str; 7] = ["rs", "c", "h", "cpp", "hpp", "pwn", "inc"];
 
 /// Every file under the package that `wanted` picks; build output
 /// and hidden folders are not the package's sources.
@@ -29,8 +29,10 @@ fn files(folder: &Path, wanted: &dyn Fn(&Path) -> bool, found: &mut Vec<PathBuf>
     }
 }
 
+/// The repository: the crate lives in `rust/`, beside the C and C++ headers it is the same
+/// contract as, and those are held to the same licensing.
 fn root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
 }
 
 #[test]

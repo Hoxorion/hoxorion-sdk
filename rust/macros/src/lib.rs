@@ -152,29 +152,29 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
             .iter()
             .map(|ty| {
                 let ty_str = quote!(#ty).to_string().replace(' ', "");
-                match ty_str.as_str() {
-                    "AmxStr" => quote! { match __args.next_string() {
-                        Some(v) => v,
-                        None => return 0,
-                    } },
-                    "AmxBuf" => quote! { match __args.next_buffer() {
-                        Some(v) => v,
-                        None => return 0,
-                    } },
-                    "f32" | "Float" => quote! { match __args.next_float() {
-                        Some(v) => v,
-                        None => return 0,
-                    } },
-                    "Cell" | "i32" => quote! { match __args.next_int() {
-                        Some(v) => v,
-                        None => return 0,
-                    } },
-                    _ => syn::Error::new_spanned(
-                        ty,
-                        "unsupported native argument type — use Cell, i32, f32, AmxStr or AmxBuf",
-                    )
-                    .to_compile_error(),
-                }
+                let reader = match ty_str.as_str() {
+                    "AmxStr" => quote!(next_string),
+                    "AmxBuf" => quote!(next_buffer),
+                    "AmxArray" => quote!(next_array),
+                    "AmxRef" => quote!(next_ref),
+                    "f32" => quote!(next_float),
+                    "f64" => quote!(next_f64),
+                    "bool" => quote!(next_bool),
+                    "i32" => quote!(next_i32),
+                    "Cell" | "i64" => quote!(next_int),
+                    _ => {
+                        return syn::Error::new_spanned(
+                            ty,
+                            "unsupported native argument type — use Cell, i64, i32, bool, f32, \
+                             f64, AmxStr, AmxBuf, AmxArray or AmxRef",
+                        )
+                        .to_compile_error();
+                    }
+                };
+                quote! { match __args.#reader() {
+                    Some(v) => v,
+                    None => return 0,
+                } }
             })
             .collect();
 
@@ -286,6 +286,43 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
                 {
                     let __handle = unsafe { ::hoxorion_sdk::safe::Amx::from_raw(__amx) };
                     ::hoxorion_sdk::safe::Plugin::on_script_unload(__plugin, &__handle);
+                }
+            }));
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn hoxorion_plugin_tick() {
+            let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                if let Ok(mut __slot) = __HOXORION_PLUGIN.lock()
+                    && let Some(__plugin) = __slot.as_mut()
+                {
+                    ::hoxorion_sdk::safe::Plugin::on_tick(__plugin);
+                }
+            }));
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn hoxorion_plugin_player_connect(__player: i32) {
+            let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                if let Ok(mut __slot) = __HOXORION_PLUGIN.lock()
+                    && let Some(__plugin) = __slot.as_mut()
+                {
+                    ::hoxorion_sdk::safe::Plugin::on_player_connect(__plugin, __player);
+                }
+            }));
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn hoxorion_plugin_player_disconnect(__player: i32, __reason: i32) {
+            let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                if let Ok(mut __slot) = __HOXORION_PLUGIN.lock()
+                    && let Some(__plugin) = __slot.as_mut()
+                {
+                    ::hoxorion_sdk::safe::Plugin::on_player_disconnect(
+                        __plugin,
+                        __player,
+                        ::hoxorion_sdk::safe::LeaveReason::from_code(__reason),
+                    );
                 }
             }));
         }
