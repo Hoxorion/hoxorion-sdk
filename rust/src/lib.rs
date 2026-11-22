@@ -64,8 +64,8 @@ pub mod safe;
 pub mod prelude {
     pub use crate::Cell;
     pub use crate::safe::{
-        Amx, AmxArray, AmxBuf, AmxRef, AmxStr, Args, CallError, LeaveReason, Plugin, ScriptId,
-        Value, log, scripts,
+        Amx, AmxArray, AmxBuf, AmxRef, AmxStr, Args, CallError, EventArg, LeaveReason, Plugin,
+        ScriptId, Value, log, scripts,
     };
     pub use hoxorion_macros::hoxorion_plugin;
 }
@@ -174,7 +174,8 @@ pub type ScriptIdFn = extern "C" fn(amx: *mut Amx) -> i32;
 pub type ScriptFn = extern "C" fn(id: i32) -> *mut Amx;
 pub type ScriptCountFn = extern "C" fn() -> u32;
 pub type PostTaskFn = extern "C" fn(run: PostFn, user: *mut c_void) -> bool;
-pub type LogFn = extern "C" fn(level: u32, text: *const c_char);
+pub type PostAfterFn = extern "C" fn(delay_ms: u32, run: PostFn, user: *mut c_void) -> bool;
+pub type LogFn = extern "C" fn(plugin: u32, level: u32, text: *const c_char);
 
 /// The table of host functions the server hands a plugin on load, as ABI-stable function
 /// pointers.
@@ -244,16 +245,27 @@ pub struct HostApi {
     /// with no script reachable — so whatever it owns is freed.
     pub post: PostTaskFn,
 
-    /// Writes a line through the server's logger. `level`: 0 error, 1 warn, 2 info, 3 debug.
-    /// **Callable from any thread.**
+    /// Writes a line through the server's logger, under this plugin's name. `plugin` is the
+    /// [`HostApi::plugin`] of the table this plugin was given; `level`: 0 error, 1 warn,
+    /// 2 info, 3 debug. **Callable from any thread.**
     pub log: LogFn,
+
+    /// [`HostApi::post`], run no sooner than `delay_ms` from now — at the first tick after
+    /// it. **Callable from any thread.** The same rule holds: every task taken runs exactly
+    /// once, and one still waiting when the server stops runs then.
+    pub post_after: PostAfterFn,
+
+    /// Who this table was given to. Each plugin gets a table of its own, with its own number
+    /// here, which is how the server names a plugin's log lines — those from its own threads
+    /// too. Pass it to [`HostApi::log`].
+    pub plugin: u32,
     // ── Fields added later go HERE, at the end, never anywhere else. Each gets a line in
     //    the layout check below and in c/include/hoxorion/plugin.h.
 }
 
 /// The part of [`HostApi`] every host provides. A host whose `size` is smaller is refused.
 pub const HOST_API_BASE_SIZE: usize =
-    core::mem::offset_of!(HostApi, log) + core::mem::size_of::<LogFn>();
+    core::mem::offset_of!(HostApi, plugin) + core::mem::size_of::<u32>();
 
 // The layout is a promise to every plugin already built — in Rust, C or C++ — so the
 // compiler checks it: a field moved, removed or resized fails the build, on 32- and 64-bit
@@ -288,8 +300,11 @@ const _: () = {
     assert!(offset_of!(HostApi, script_count) == 8 + 12 * P);
     assert!(offset_of!(HostApi, post) == 8 + 13 * P);
     assert!(offset_of!(HostApi, log) == 8 + 14 * P);
-    assert!(HOST_API_BASE_SIZE == 8 + 15 * P);
-    assert!(size_of::<HostApi>() == 8 + 15 * P);
+    assert!(offset_of!(HostApi, post_after) == 8 + 15 * P);
+    assert!(offset_of!(HostApi, plugin) == 8 + 16 * P);
+    assert!(HOST_API_BASE_SIZE == 8 + 16 * P + 4);
+    // Padded to the pointer's alignment: 8 + 17 pointers on 64-bit, 8 + 16 + 4 on 32-bit.
+    assert!(size_of::<HostApi>() == (8 + 16 * P + 4).div_ceil(P) * P);
 };
 
 // ── Plugin exports (plugin → server) ────────────────────────────────────────
@@ -315,6 +330,12 @@ pub type PlayerConnectFn = unsafe extern "C" fn(player: i32);
 /// A player left, after the scripts have heard of it. `reason`: 0 timeout, 1 quit, 2 kick.
 pub type PlayerDisconnectFn = unsafe extern "C" fn(player: i32, reason: i32);
 
+/// Every callback the server raises on the scripts (`OnPlayerText`, `OnPlayerDeath`, …), with
+/// the arguments the scripts get: integers as [`value_kind::CELL`], text as
+/// [`value_kind::STRING`] (valid for the call only). Once per event, before the scripts hear
+/// of it; it only observes, so what it does cannot change what the scripts are told.
+pub type EventFn = unsafe extern "C" fn(name: *const c_char, args: *const Value, count: u32);
+
 /// The symbol names the server resolves. Only the first two are required.
 pub mod symbols {
     /// Reports the plugin's [`ABI_VERSION`](super::ABI_VERSION).
@@ -333,4 +354,6 @@ pub mod symbols {
     pub const PLAYER_CONNECT: &str = "hoxorion_plugin_player_connect";
     /// A player left.
     pub const PLAYER_DISCONNECT: &str = "hoxorion_plugin_player_disconnect";
+    /// Any callback the server raises.
+    pub const EVENT: &str = "hoxorion_plugin_event";
 }

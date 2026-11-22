@@ -49,13 +49,13 @@ inline const HxHostApi *&host() {
 /// Log lines through the server's logger. Any thread.
 namespace log {
 inline void write(uint32_t level, const std::string &text) {
-    if (const HxHostApi *h = host()) h->log(level, text.c_str());
+    if (const HxHostApi *h = host()) h->log(h->plugin, level, text.c_str());
 }
 inline void error(const std::string &text) { write(0, text); }
 /// For `catch` blocks: it allocates nothing, so it cannot throw while an exception is being
 /// handled — a throw there, inside a noexcept function, would end the server.
 inline void error_literal(const char *text) noexcept {
-    if (const HxHostApi *h = host()) h->log(0, text);
+    if (const HxHostApi *h = host()) h->log(h->plugin, 0, text);
 }
 inline void warn(const std::string &text) { write(1, text); }
 inline void info(const std::string &text) { write(2, text); }
@@ -247,21 +247,54 @@ template <class F> void each_script(F &&f) {
 
 /// Runs `task` on the script thread at the next tick. Any thread. False if refused, in which
 /// case it never runs.
+namespace detail {
+/// Runs a boxed task once and frees it, whatever it throws.
+inline void run_task(void *user) {
+    std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()> *>(user));
+    try {
+        (*task)();
+    } catch (...) {
+        log::error_literal("a posted task threw");
+    }
+}
+} // namespace detail
+
 inline bool post(std::function<void()> task) {
     if (!host()) return false;
     auto *boxed = new std::function<void()>(std::move(task));
-    auto run = [](void *user) {
-        std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()> *>(user));
-        try {
-            (*task)();
-        } catch (...) {
-            log::error_literal("a posted task threw");
-        }
-    };
-    if (host()->post(run, boxed)) return true;
+    if (host()->post(detail::run_task, boxed)) return true;
     delete boxed;
     return false;
 }
+
+/// post(), run no sooner than `delay_ms` from now. Any thread.
+inline bool post_after(uint32_t delay_ms, std::function<void()> task) {
+    if (!host()) return false;
+    auto *boxed = new std::function<void()>(std::move(task));
+    if (host()->post_after(delay_ms, detail::run_task, boxed)) return true;
+    delete boxed;
+    return false;
+}
+
+/// An event's arguments, as on_event() gets them: integers and text, valid for the call.
+class EventArgs {
+public:
+    EventArgs(const HxValue *args, uint32_t count) : args_(args), count_(args ? count : 0) {}
+    size_t size() const { return count_; }
+    /// Argument `i` as an integer, if it is one.
+    std::optional<HxCell> integer(size_t i) const {
+        return i < count_ && args_[i].kind == HX_VALUE_CELL ? std::optional<HxCell>(args_[i].cell) : std::nullopt;
+    }
+    /// Argument `i` as text, if it is some.
+    std::optional<std::string_view> text(size_t i) const {
+        if (i >= count_ || args_[i].kind != HX_VALUE_STRING || !args_[i].data) return std::nullopt;
+        return std::string_view(static_cast<const char *>(args_[i].data), args_[i].len);
+    }
+
+private:
+    const HxValue *args_;
+    size_t count_;
+};
 
 /// What a plugin implements. Every method has a default.
 struct Plugin {
@@ -273,6 +306,8 @@ struct Plugin {
     virtual void on_tick() {}
     virtual void on_player_connect(int32_t) {}
     virtual void on_player_disconnect(int32_t, int32_t /* HX_LEAVE_* */) {}
+    /// Any callback the server raises on the scripts, just before they get it. Only observes.
+    virtual void on_event(std::string_view /* name */, const EventArgs &) {}
 };
 
 /// A native, as HX_NATIVE takes it.
@@ -372,6 +407,13 @@ template <class F> void guard(const char *what, F &&f) noexcept {
     extern "C" HX_EXPORT void hoxorion_plugin_player_disconnect(int32_t player, int32_t reason) { \
         ::hoxorion::guard("a plugin threw as a player left", [&] {                             \
             if (hx_instance) hx_instance->on_player_disconnect(player, reason);                \
+        });                                                                                    \
+    }                                                                                          \
+    extern "C" HX_EXPORT void hoxorion_plugin_event(const char *name, const HxValue *args,    \
+                                                    uint32_t count) {                          \
+        ::hoxorion::guard("a plugin threw hearing an event", [&] {                             \
+            if (hx_instance && name)                                                           \
+                hx_instance->on_event(name, ::hoxorion::EventArgs(args, count));               \
         });                                                                                    \
     }
 

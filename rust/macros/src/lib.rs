@@ -235,9 +235,8 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
                 if !unsafe { ::hoxorion_sdk::safe::set_host(host) } {
                     return false;
                 }
-                let mut __slot = match __HOXORION_PLUGIN.lock() {
-                    Ok(s) => s,
-                    Err(_) => return false,
+                let Some(mut __slot) = ::hoxorion_sdk::safe::lock_plugin(&__HOXORION_PLUGIN) else {
+                    return false;
                 };
                 let mut __plugin = <#plugin_ty as ::hoxorion_sdk::safe::Plugin>::new();
                 ::hoxorion_sdk::safe::Plugin::on_load(&mut __plugin);
@@ -250,7 +249,7 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
         #[unsafe(no_mangle)]
         pub extern "C" fn hoxorion_plugin_unload() {
             let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                if let Ok(mut __slot) = __HOXORION_PLUGIN.lock()
+                if let Some(mut __slot) = ::hoxorion_sdk::safe::lock_plugin(&__HOXORION_PLUGIN)
                     && let Some(__plugin) = __slot.as_mut()
                 {
                     ::hoxorion_sdk::safe::Plugin::on_unload(__plugin);
@@ -269,7 +268,7 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
                 // Natives are registered BEFORE the callback, so a plugin's own
                 // `on_script_load` can already call into the script it just extended.
                 #(#registrations)*
-                if let Ok(mut __slot) = __HOXORION_PLUGIN.lock()
+                if let Some(mut __slot) = ::hoxorion_sdk::safe::lock_plugin(&__HOXORION_PLUGIN)
                     && let Some(__plugin) = __slot.as_mut()
                 {
                     let __handle = unsafe { ::hoxorion_sdk::safe::Amx::from_raw(__amx) };
@@ -281,7 +280,7 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
         #[unsafe(no_mangle)]
         pub extern "C" fn hoxorion_plugin_amx_unload(__amx: *mut ::hoxorion_sdk::Amx) {
             let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                if let Ok(mut __slot) = __HOXORION_PLUGIN.lock()
+                if let Some(mut __slot) = ::hoxorion_sdk::safe::lock_plugin(&__HOXORION_PLUGIN)
                     && let Some(__plugin) = __slot.as_mut()
                 {
                     let __handle = unsafe { ::hoxorion_sdk::safe::Amx::from_raw(__amx) };
@@ -293,7 +292,7 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
         #[unsafe(no_mangle)]
         pub extern "C" fn hoxorion_plugin_tick() {
             let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                if let Ok(mut __slot) = __HOXORION_PLUGIN.lock()
+                if let Some(mut __slot) = ::hoxorion_sdk::safe::lock_plugin(&__HOXORION_PLUGIN)
                     && let Some(__plugin) = __slot.as_mut()
                 {
                     ::hoxorion_sdk::safe::Plugin::on_tick(__plugin);
@@ -304,7 +303,7 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
         #[unsafe(no_mangle)]
         pub extern "C" fn hoxorion_plugin_player_connect(__player: i32) {
             let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                if let Ok(mut __slot) = __HOXORION_PLUGIN.lock()
+                if let Some(mut __slot) = ::hoxorion_sdk::safe::lock_plugin(&__HOXORION_PLUGIN)
                     && let Some(__plugin) = __slot.as_mut()
                 {
                     ::hoxorion_sdk::safe::Plugin::on_player_connect(__plugin, __player);
@@ -315,7 +314,7 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
         #[unsafe(no_mangle)]
         pub extern "C" fn hoxorion_plugin_player_disconnect(__player: i32, __reason: i32) {
             let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                if let Ok(mut __slot) = __HOXORION_PLUGIN.lock()
+                if let Some(mut __slot) = ::hoxorion_sdk::safe::lock_plugin(&__HOXORION_PLUGIN)
                     && let Some(__plugin) = __slot.as_mut()
                 {
                     ::hoxorion_sdk::safe::Plugin::on_player_disconnect(
@@ -323,6 +322,30 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
                         __player,
                         ::hoxorion_sdk::safe::LeaveReason::from_code(__reason),
                     );
+                }
+            }));
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn hoxorion_plugin_event(
+            __name: *const ::std::ffi::c_char,
+            __args: *const ::hoxorion_sdk::Value,
+            __count: u32,
+        ) {
+            let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                if __name.is_null() {
+                    return;
+                }
+                // SAFETY: the host passes a NUL-terminated name and `__count` values, all
+                // valid for this call.
+                let Ok(__name) = unsafe { ::std::ffi::CStr::from_ptr(__name) }.to_str() else {
+                    return;
+                };
+                let __args = unsafe { ::hoxorion_sdk::safe::event_args(__args, __count) };
+                if let Some(mut __slot) = ::hoxorion_sdk::safe::lock_plugin(&__HOXORION_PLUGIN)
+                    && let Some(__plugin) = __slot.as_mut()
+                {
+                    ::hoxorion_sdk::safe::Plugin::on_event(__plugin, __name, &__args);
                 }
             }));
         }

@@ -112,11 +112,19 @@ the C and C++ examples.
   argument checked exactly as a script's own call is.
 - **The tick and players.** `on_tick` once per server tick; `on_player_connect` before the
   scripts hear of a player, `on_player_disconnect` after.
+- **Every event.** `on_event` hears each callback the server raises on the scripts
+  (`OnPlayerText`, `OnPlayerDeath`, …) with the arguments they get, just before they do.
+  It only observes.
 - **Its own threads.** Scripts run only on the server's script thread. Work done elsewhere
   comes back through `post`, which any thread may call; the task runs at the next tick, and
   from there a script is reached by the id the plugin kept (`scripts::with`,
-  `hoxorion::with_script`).
-- **The server's log**, from any thread.
+  `hoxorion::with_script`). `post_after` does the same after a delay. Every task taken runs
+  exactly once — one still waiting when the server stops runs then — so what it holds is
+  always freed.
+- **The server's log**, from any thread, under the plugin's name.
+- **Survive its own bugs.** A panic (Rust) or an exception (C++) in an entry point is caught
+  and logged, and the plugin keeps running; a call that would re-enter the plugin on the
+  same thread is skipped rather than locking the server.
 
 ## Cells and floats
 

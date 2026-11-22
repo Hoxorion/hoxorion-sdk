@@ -18,6 +18,9 @@
 //   void     hoxorion_plugin_tick(void);
 //   void     hoxorion_plugin_player_connect(int32_t player);
 //   void     hoxorion_plugin_player_disconnect(int32_t player, int32_t reason);
+//   void     hoxorion_plugin_event(const char *name, const HxValue *args, uint32_t count);
+//                any callback the server raises, with its arguments (CELL or STRING);
+//                it only observes
 //
 // HX_EXPORT marks them. Every function in the host table may be called only on the
 // server's script thread (inside a native or one of the functions above), except `post`
@@ -115,7 +118,13 @@ typedef struct HxHostApi {
     /* Any thread. Every task taken runs exactly once — one still queued when the server stops
      * runs then, before unload, with no script reachable — so `user` is always given back. */
     bool (*post)(HxPostFn run, void *user);
-    void (*log)(uint32_t level, const char *text); /* any thread; 0 error .. 3 debug */
+    /* Any thread. `plugin` is this table's own `plugin` field, so the line goes out under
+     * this plugin's name; level 0 error .. 3 debug. hx_log() fills it in. */
+    void (*log)(uint32_t plugin, uint32_t level, const char *text);
+    /* post, run no sooner than `delay_ms` from now. Any thread; the same rule holds. */
+    bool (*post_after)(uint32_t delay_ms, HxPostFn run, void *user);
+    /* Who this table was given to: each plugin gets its own. */
+    uint32_t plugin;
     /* Fields added later go here, at the end. */
 } HxHostApi;
 
@@ -136,7 +145,14 @@ HX_STATIC_ASSERT(offsetof(HxValue, data) == 24, "HxValue layout");
 HX_STATIC_ASSERT(sizeof(HxValue) == 32, "HxValue layout");
 HX_STATIC_ASSERT(offsetof(HxHostApi, register_native) == 8, "HxHostApi layout");
 HX_STATIC_ASSERT(offsetof(HxHostApi, log) == 8 + 14 * sizeof(void *), "HxHostApi layout");
-HX_STATIC_ASSERT(sizeof(HxHostApi) == 8 + 15 * sizeof(void *), "HxHostApi layout");
+HX_STATIC_ASSERT(offsetof(HxHostApi, post_after) == 8 + 15 * sizeof(void *), "HxHostApi layout");
+HX_STATIC_ASSERT(offsetof(HxHostApi, plugin) == 8 + 16 * sizeof(void *), "HxHostApi layout");
+HX_STATIC_ASSERT(sizeof(HxHostApi) == (8 + 16 * sizeof(void *) + 4 + sizeof(void *) - 1) / sizeof(void *) * sizeof(void *), "HxHostApi layout");
+
+/* A log line under this plugin's name. */
+static inline void hx_log(const HxHostApi *host, uint32_t level, const char *text) {
+    host->log(host->plugin, level, text);
+}
 
 /* A float as a script of `bits` keeps it in a cell: a float's bits in a 32-bit script, a
  * double's in a 64-bit one. Return this from a native whose Pawn result is Float:. */

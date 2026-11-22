@@ -18,8 +18,8 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use crate::{
     CallFn, Cell, CellBitsFn, GetArrayFn, GetCellFn, GetStringFn, HOST_API_BASE_SIZE, HostApi,
-    LogFn, PostTaskFn, RegisterNativeFn, ScriptCountFn, ScriptFn, ScriptIdFn, SetArrayFn,
-    SetCellFn, SetStringFn, call_status, value_kind,
+    LogFn, PostAfterFn, PostTaskFn, RegisterNativeFn, ScriptCountFn, ScriptFn, ScriptIdFn,
+    SetArrayFn, SetCellFn, SetStringFn, call_status, value_kind,
 };
 
 /// Longest string this SDK will read out of a script in one go.
@@ -119,6 +119,8 @@ host_fields! {
     script_count: ScriptCountFn,
     post: PostTaskFn,
     log: LogFn,
+    post_after: PostAfterFn,
+    plugin: u32,
 }
 
 impl Host {
@@ -491,9 +493,27 @@ pub mod scripts {
         let Some(post) = host().and_then(|h| h.post()) else {
             return false;
         };
+        hand_over(task, |user| post(run, user))
+    }
+
+    /// [`post`], run no sooner than `delay` from now — at the first tick after it. Callable
+    /// from any thread. A delay past `u32::MAX` milliseconds (49 days) is held to that.
+    pub fn post_after(delay: core::time::Duration, task: impl FnOnce() + Send + 'static) -> bool {
+        let Some(post_after) = host().and_then(|h| h.post_after()) else {
+            return false;
+        };
+        let ms = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
+        hand_over(task, |user| post_after(ms, run, user))
+    }
+
+    /// Boxes `task` for the host, and takes it back when the host refuses it.
+    fn hand_over(
+        task: impl FnOnce() + Send + 'static,
+        give: impl FnOnce(*mut c_void) -> bool,
+    ) -> bool {
         let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(task));
         let user = Box::into_raw(boxed).cast::<c_void>();
-        if post(run, user) {
+        if give(user) {
             return true;
         }
         // Refused: it will never run, so it is reclaimed here instead of leaking.
@@ -755,7 +775,10 @@ pub mod log {
     use super::{CStr, host};
 
     fn write(level: u32, text: &str) {
-        let Some(log) = host().and_then(|h| h.log()) else {
+        let Some(h) = host() else {
+            return;
+        };
+        let Some(log) = h.log() else {
             return;
         };
         // A NUL in the middle would cut the line; replaced rather than dropped, so a log
@@ -764,7 +787,8 @@ pub mod log {
         let Ok(c) = std::ffi::CString::new(cleaned) else {
             return;
         };
-        log(level, c.as_ptr());
+        // The table's own number, so the server writes the line under this plugin's name.
+        log(h.plugin().unwrap_or(u32::MAX), level, c.as_ptr());
     }
 
     pub fn error(text: &str) {
@@ -846,6 +870,125 @@ pub trait Plugin: Sized {
 
     /// A player left; the scripts have already heard of it.
     fn on_player_disconnect(&mut self, _player: i32, _reason: LeaveReason) {}
+
+    /// Any callback the server raises on the scripts (`OnPlayerText`, `OnPlayerDeath`, …),
+    /// with the arguments they get, just before they get it. Only observes: nothing done
+    /// here changes what the scripts are told.
+    fn on_event(&mut self, _name: &str, _args: &[EventArg<'_>]) {}
+}
+
+/// One argument of an event, as [`Plugin::on_event`] gets it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EventArg<'a> {
+    Int(Cell),
+    Text(&'a str),
+}
+
+impl EventArg<'_> {
+    /// The integer, if this is one.
+    pub fn int(&self) -> Option<Cell> {
+        match self {
+            EventArg::Int(v) => Some(*v),
+            EventArg::Text(_) => None,
+        }
+    }
+
+    /// The text, if this is some.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            EventArg::Text(t) => Some(t),
+            EventArg::Int(_) => None,
+        }
+    }
+}
+
+/// Reads an event's arguments as the host passed them. Called by the generated entry
+/// point — not by hand. A kind it does not know, or text that is not UTF-8, reads as an
+/// empty text rather than a guess.
+///
+/// # Safety
+/// `args` points at `count` values that stay valid for the call, their text where `data`
+/// says.
+pub unsafe fn event_args<'a>(args: *const crate::Value, count: u32) -> Vec<EventArg<'a>> {
+    if args.is_null() || count == 0 {
+        return Vec::new();
+    }
+    // SAFETY: the host promises `count` values at `args`.
+    let raw = unsafe { core::slice::from_raw_parts(args, count as usize) };
+    raw.iter()
+        .map(|v| match v.kind {
+            value_kind::CELL => EventArg::Int(v.cell),
+            value_kind::STRING if !v.data.is_null() => {
+                // SAFETY: a STRING value points at `len` bytes, valid for the call.
+                let bytes =
+                    unsafe { core::slice::from_raw_parts(v.data.cast::<u8>(), v.len as usize) };
+                EventArg::Text(core::str::from_utf8(bytes).unwrap_or(""))
+            }
+            _ => EventArg::Text(""),
+        })
+        .collect()
+}
+
+std::thread_local! {
+    /// Whether this thread is inside one of the plugin's entry points right now.
+    static INSIDE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// The plugin, held for one of its entry points. Lets go of the lock, and of the mark that
+/// this thread is inside, when dropped.
+pub struct PluginGuard<'a, T> {
+    guard: std::sync::MutexGuard<'a, T>,
+}
+
+impl<T> core::ops::Deref for PluginGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for PluginGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for PluginGuard<'_, T> {
+    fn drop(&mut self) {
+        INSIDE.with(|inside| inside.set(false));
+    }
+}
+
+/// The plugin's own lock, for one of its entry points. Called by the generated code.
+///
+/// The one call that must not wait is a re-entry: an event raised while this same thread is
+/// still inside another of the plugin's entry points (its tick calling into a script that
+/// makes the server raise one). Waiting there would be waiting on itself forever, so that
+/// call is skipped and said in the log. Any other thread simply waits its turn.
+///
+/// A panic inside an entry point poisons the mutex, and every call after would otherwise
+/// fail in silence: the plugin stops for good with nothing said. The lock is taken back,
+/// the panic said in the log, and the plugin carries on with its state as the panic left
+/// it — its to recover from, and the lesser harm.
+pub fn lock_plugin<T>(mutex: &std::sync::Mutex<T>) -> Option<PluginGuard<'_, T>> {
+    if INSIDE.with(core::cell::Cell::get) {
+        log::warn(
+            "the plugin was called again while still busy on this thread; that call was skipped",
+        );
+        return None;
+    }
+    let guard = match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            mutex.clear_poison();
+            log::warn(
+                "the plugin panicked earlier while busy; carrying on with its state as it was left",
+            );
+            poisoned.into_inner()
+        }
+    };
+    INSIDE.with(|inside| inside.set(true));
+    Some(PluginGuard { guard })
 }
 
 #[cfg(test)]
@@ -940,6 +1083,69 @@ mod tests {
     }
 
     #[test]
+    fn the_plugin_lock_skips_a_re_entry_and_survives_a_panic() {
+        let mutex = std::sync::Mutex::new(1);
+        {
+            let first = lock_plugin(&mutex).expect("free");
+            assert_eq!(*first, 1);
+            // The same thread coming back while still inside would wait on itself forever.
+            assert!(lock_plugin(&mutex).is_none(), "a re-entry is skipped");
+        }
+        assert!(
+            lock_plugin(&mutex).is_some(),
+            "and once out, it is free again"
+        );
+
+        // A panic while holding it poisons the mutex; the next entry takes it back.
+        let _ = std::panic::catch_unwind(|| {
+            let _held = lock_plugin(&mutex).unwrap();
+            panic!("inside the plugin");
+        });
+        assert!(mutex.is_poisoned());
+        let mut again = lock_plugin(&mutex).expect("recovered");
+        *again += 1;
+        drop(again);
+        assert!(!mutex.is_poisoned());
+        assert_eq!(*mutex.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn event_arguments_are_read_as_the_host_passed_them() {
+        let text = "olá";
+        let raw = [
+            crate::Value {
+                kind: value_kind::CELL,
+                len: 0,
+                cell: 7,
+                real: 0.0,
+                data: core::ptr::null_mut(),
+            },
+            crate::Value {
+                kind: value_kind::STRING,
+                len: text.len() as u32,
+                cell: 0,
+                real: 0.0,
+                data: text.as_ptr().cast_mut().cast(),
+            },
+            crate::Value {
+                kind: 99,
+                len: 0,
+                cell: 0,
+                real: 0.0,
+                data: core::ptr::null_mut(),
+            },
+        ];
+        let args = unsafe { event_args(raw.as_ptr(), 3) };
+        assert_eq!(
+            args,
+            vec![EventArg::Int(7), EventArg::Text("olá"), EventArg::Text("")]
+        );
+        assert_eq!(args[0].int(), Some(7));
+        assert_eq!(args[1].text(), Some("olá"));
+        assert!(unsafe { event_args(core::ptr::null(), 4) }.is_empty());
+    }
+
+    #[test]
     fn leave_reasons_read_from_their_codes() {
         assert_eq!(LeaveReason::from_code(1), LeaveReason::Quit);
         assert_eq!(LeaveReason::from_code(2), LeaveReason::Kicked);
@@ -993,7 +1199,10 @@ mod tests {
         extern "C" fn post(_: crate::PostFn, _: *mut c_void) -> bool {
             false
         }
-        extern "C" fn log(_: u32, _: *const c_char) {}
+        extern "C" fn log(_: u32, _: u32, _: *const c_char) {}
+        extern "C" fn post_after(_: u32, _: crate::PostFn, _: *mut c_void) -> bool {
+            false
+        }
         HostApi {
             abi_version: crate::ABI_VERSION,
             size: size as u32,
@@ -1012,6 +1221,8 @@ mod tests {
             script_count: count,
             post,
             log,
+            post_after,
+            plugin: 0,
         }
     }
 
@@ -1031,6 +1242,7 @@ mod tests {
         };
         assert!(before_log.post().is_some());
         assert!(before_log.log().is_none());
+        assert!(before_log.plugin().is_none());
         let whole = Host {
             table: &t,
             size: HOST_API_BASE_SIZE,

@@ -25,7 +25,7 @@ HX_EXPORT uint32_t hoxorion_plugin_abi_version(void) { return HX_ABI_VERSION; }
 HX_EXPORT bool hoxorion_plugin_load(const HxHostApi *h) {
     if (!h || h->size < sizeof(HxHostApi)) return false;
     host = h;
-    host->log(2, "hello loaded");
+    hx_log(host, 2, "hello loaded");
     return true;
 }
 
