@@ -75,7 +75,11 @@ impl Parse for NativeDecl {
         } else {
             Punctuated::new()
         };
-        Ok(Self { script_name, func, args })
+        Ok(Self {
+            script_name,
+            func,
+            args,
+        })
     }
 }
 

@@ -143,6 +143,23 @@ so a plugin can tell whether a function it was built against exists on an older 
 (`HX_HAS` in C). A change that breaks the contract changes `ABI_VERSION`, and the server
 refuses a plugin built for another.
 
+## Tests
+
+The C and C++ headers are tested by a stand-in server, `tests/host.c`, which loads a test
+plugin in each language and drives it through every export: strings, arrays, references,
+calls back into the host, events, work posted from other threads, exceptions, and a clean
+stop. It runs under the sanitizers, so a leak, an overflow, undefined behaviour or a data
+race fails it:
+
+```sh
+cmake -S . -B build -DHOXORION_SDK_TESTS=ON -DHOXORION_SDK_SANITIZE=address,undefined
+cmake --build build && ctest --test-dir build --output-on-failure
+```
+
+`-DHOXORION_SDK_SANITIZE=thread` checks for data races instead. CI runs both, with GCC and
+Clang. The Rust SDK is tested with `cargo test` in `rust/`; the server's own tests load a
+plugin in each language through the real loader.
+
 ## License
 
 Apache-2.0 (see [`LICENSE`](LICENSE)). Contributions under the [CLA](CLA.md) and the

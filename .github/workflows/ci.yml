@@ -1,0 +1,56 @@
+# Checks this package with the shared Rust and CodeQL workflows of Hoxorion/.github.
+name: CI
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+  schedule:
+    # Weekly, for advisories and queries published against unchanged code.
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    uses: Hoxorion/.github/.github/workflows/rust.yml@master
+    with:
+      directory: rust
+
+  codeql:
+    uses: Hoxorion/.github/.github/workflows/codeql.yml@master
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+
+  # The C and C++ headers, driven by a stand-in server (tests/host.c) under the sanitizers:
+  # a leak, an overflow, undefined behaviour or a data race fails the run. With both
+  # compilers, since a plugin may be built with either.
+  c-cpp:
+    name: C and C++ (${{ matrix.compiler }}, ${{ matrix.sanitize }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [ gcc, clang ]
+        sanitize: [ "address,undefined", thread ]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure
+        env:
+          COMPILER: ${{ matrix.compiler }}
+          SANITIZE: ${{ matrix.sanitize }}
+        run: |
+          if [ "$COMPILER" = clang ]; then cc=clang; cxx=clang++; else cc=gcc; cxx=g++; fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=$cc \
+            -DCMAKE_CXX_COMPILER=$cxx -DHOXORION_SDK_TESTS=ON "-DHOXORION_SDK_SANITIZE=$SANITIZE"
+      - name: Build
+        run: cmake --build build -j
+      - name: Test
+        run: ctest --test-dir build --output-on-failure

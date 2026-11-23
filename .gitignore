@@ -7,3 +7,6 @@ target/
 # A library: the lock file belongs to whoever BUILDS it, not to this package. Pinning it
 # here would only pin our own test runs, and would conflict on every dependency bump.
 Cargo.lock
+
+# CMake builds of the C and C++ tests.
+/build*/
