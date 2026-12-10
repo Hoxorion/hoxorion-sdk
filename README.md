@@ -2,7 +2,7 @@
 
 The Hoxorion plugin SDK: what a plugin is written against, in **Rust, C or C++**.
 
-A plugin is a shared library (`.so` on Linux, `.dll` on Windows) that the server loads from
+A plugin is a shared library (`.so` on Linux, `.dll` on Windows, `.dylib` on macOS) that the server loads from
 `plugins/`. It adds natives that scripts call, calls back into scripts, hears the server's
 tick and players coming and going, and can do slow work on threads of its own.
 
