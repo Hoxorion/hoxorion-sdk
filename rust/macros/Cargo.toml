@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["NullSablex and the Hoxorion contributors"]
+description = "The export macros of hoxorion-sdk. Depend on hoxorion-sdk, not on this crate."
+repository = "https://github.com/Hoxorion/hoxorion-sdk"
+homepage = "https://hoxorion.org/sdk"
 
 # Part of hoxorion-sdk, not a crate anyone depends on directly.
 #
