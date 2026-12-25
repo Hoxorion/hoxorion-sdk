@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static int failures;
 #define CHECK(cond)                                                                    \
@@ -205,6 +206,56 @@ static void host_log(uint32_t plugin, uint32_t level, const char *text) {
     fprintf(stderr, "[plugin %u, level %u] %s\n", plugin, level, text);
 }
 
+/* Where the script called the running native: fixed text, as a script built with -d3 gives. */
+static int64_t caller(HxAmx *amx, char *buf, uint32_t cap) {
+    (void)amx;
+    static const char text[] = "in native Test_X, called at t.pwn:3";
+    if (buf && cap) snprintf(buf, cap, "%s", text);
+    return (int64_t)(sizeof text - 1);
+}
+
+/* Debug hooks the plugin added: run by step(), as the server runs them at each line. */
+static struct { HxDebugHookFn hook; void *user; } hooks[4];
+static int hook_count;
+
+static bool add_debug_hook(HxAmx *amx, HxDebugHookFn hook, void *user) {
+    (void)amx;
+    for (int i = 0; i < hook_count; ++i)
+        if (hooks[i].hook == hook && hooks[i].user == user) return true;
+    if (hook_count == 4) return false;
+    hooks[hook_count].hook = hook;
+    hooks[hook_count].user = user;
+    ++hook_count;
+    return true;
+}
+
+static bool remove_debug_hook(HxAmx *amx, HxDebugHookFn hook, void *user) {
+    (void)amx;
+    for (int i = 0; i < hook_count; ++i)
+        if (hooks[i].hook == hook && hooks[i].user == user) {
+            hooks[i] = hooks[--hook_count];
+            return true;
+        }
+    return false;
+}
+
+/* Every code offset is "main (t.pwn:5)" in this script. */
+static int64_t locate(HxAmx *amx, HxCell address, char *buf, uint32_t cap) {
+    (void)amx;
+    (void)address;
+    static const char text[] = "main (t.pwn:5)";
+    if (buf && cap) snprintf(buf, cap, "%s", text);
+    return (int64_t)(sizeof text - 1);
+}
+
+/* One line of the script: every hook is called; false when one stopped it. */
+static bool step(HxAmx *amx, HxCell pri) {
+    HxRegisters at = {8, 0, 0, 0, pri, 0};
+    bool go_on = true;
+    for (int i = 0; i < hook_count; ++i) go_on = hooks[i].hook(amx, &at, hooks[i].user) && go_on;
+    return go_on;
+}
+
 /* ---- Driving the plugin -------------------------------------------------------------- */
 
 static HxNativeFn native(const char *name) {
@@ -283,7 +334,8 @@ int main(int argc, char **argv) {
     HxHostApi host = {
         HX_ABI_VERSION, (uint32_t)sizeof(HxHostApi), register_native, call_public, call_native,
         get_cell, set_cell, get_string, set_string, get_array, set_array, cell_bits, script_id,
-        script_at, script_count, post, host_log, post_after, 7,
+        script_at, script_count, post, host_log, post_after, 7, caller, add_debug_hook,
+        remove_debug_hook, locate,
     };
 
     /* A table smaller than the plugin was built against is refused, and so is none. */
@@ -349,6 +401,15 @@ int main(int argc, char **argv) {
     CHECK(script.done_sum == 40);
 
     if (cpp) {
+        bool (*filter)(const char *, const HxValue *, uint32_t) =
+            (bool (*)(const char *, const HxValue *, uint32_t))dlsym(plugin, "hoxorion_plugin_filter");
+        CHECK(filter != NULL);
+        if (filter) {
+            HxValue yes[2] = {hx_cell(1), hx_string("yes")}, no[2] = {hx_cell(1), hx_string("no")};
+            CHECK(filter("OnPlayerText", yes, 2));
+            CHECK(!filter("OnPlayerText", no, 2));
+            CHECK(filter("OnPlayerCommandText", no, 2));
+        }
         int before = log_lines;
         CHECK(call("Test_Throw", 0, NULL) == 0);
         CHECK(log_lines == before + 1);
@@ -359,8 +420,54 @@ int main(int argc, char **argv) {
         CHECK(strstr(last_line, "threw") != NULL);
     }
 
+    /* A missing argument is logged with where the script called the native. */
+    {
+        int before = log_lines;
+        CHECK(call("Test_Divide", 1, (HxCell[]){6}) == 0);
+        CHECK(log_lines == before + 1);
+        CHECK(strstr(last_line, "argument 2 is missing") != NULL);
+        CHECK(strstr(last_line, "t.pwn:3") != NULL);
+        CHECK(call("Test_Divide", 2, (HxCell[]){42, 6}) == 7);
+        if (cpp) { /* a typed native's error is logged and returns 0 */
+            before = log_lines;
+            CHECK(call("Test_Divide", 2, (HxCell[]){1, 0}) == 0);
+            CHECK(log_lines == before + 1);
+            CHECK(strstr(last_line, "division by zero") != NULL);
+        }
+    }
+
+    /* Log files rotate: path, path.1, path.2, never more than keep. */
+    {
+        char dir[] = "/tmp/hxlogXXXXXX", path[600], name[620];
+        CHECK(mkdtemp(dir) != NULL);
+        snprintf(path, sizeof path, "%s/plugin.log", dir);
+        put_string(3000, path);
+        CHECK(call("Test_LogFile", 1, (HxCell[]){3000}) == 1);
+        FILE *f = fopen(path, "r");
+        CHECK(f != NULL);
+        if (f) fclose(f);
+        for (int n = 1; n <= 3; ++n) {
+            snprintf(name, sizeof name, "%s.%d", path, n);
+            f = fopen(name, "r");
+            CHECK((f != NULL) == (n <= 2));
+            if (f) fclose(f);
+            remove(name);
+        }
+        remove(path);
+        rmdir(dir);
+    }
+
     /* Stopping: work still queued runs before unload, with no script reachable, and work
      * posted after that is refused — either way its memory is given back. */
+    if (cpp) { /* a debug hook: sees each line, can stop the script, is gone once removed */
+        CHECK(call("Test_Trace", 0, NULL) == 1);
+        CHECK(step(&script, 0));
+        CHECK(!step(&script, 99));
+        CHECK(call("Test_TraceStop", 0, NULL) == 2);
+        CHECK(hook_count == 0);
+        CHECK(step(&script, 99));
+    }
+
     CHECK(call("Test_Post", 1, (HxCell[]){1}) == 1);
     amx_unload(&script);
     reachable = 0;

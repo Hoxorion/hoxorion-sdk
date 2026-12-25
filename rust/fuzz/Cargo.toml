@@ -1,0 +1,38 @@
+# Fuzzing for what the SDK reads from outside the plugin: include files on disk and the
+# descriptions other plugins hand over. Kept out of the SDK's build: it needs nightly and
+# links libFuzzer. Run with `cargo +nightly fuzz run <target>`.
+[package]
+name = "hoxorion-sdk-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+authors = ["NullSablex and the Hoxorion contributors"]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hoxorion-sdk = { path = ".." }
+
+[[bin]]
+name = "include_compare"
+path = "fuzz_targets/include_compare.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "described"
+path = "fuzz_targets/described.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "float_cells"
+path = "fuzz_targets/float_cells.rs"
+test = false
+doc = false
+bench = false

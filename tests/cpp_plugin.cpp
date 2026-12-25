@@ -8,6 +8,7 @@
 
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace {
@@ -34,6 +35,9 @@ struct TestPlugin : hoxorion::Plugin {
     void on_player_disconnect(int32_t player, int32_t reason) override {
         if (players == player * 10) players += reason;
     }
+    bool allow_event(std::string_view name, const hoxorion::EventArgs &args) override {
+        return !(name == "OnPlayerText" && args.text(1) == std::string_view("no"));
+    }
     void on_event(std::string_view, const hoxorion::EventArgs &args) override {
         events += 1000;
         for (size_t i = 0; i < args.size(); ++i) {
@@ -42,6 +46,29 @@ struct TestPlugin : hoxorion::Plugin {
         }
     }
 };
+
+// The debug hook Test_Trace adds, and what it saw.
+std::optional<hoxorion::Amx::DebugHook> trace_hook;
+HxCell trace_seen = 0;
+std::string trace_line;
+
+// Test_Trace(): from now on, counts every line; the last one's place is kept.
+HxCell trace(hoxorion::Amx &amx, hoxorion::Args &) {
+    trace_seen = 0;
+    trace_hook = amx.add_debug_hook([](hoxorion::Amx script, const HxRegisters &at) {
+        ++trace_seen;
+        trace_line = script.locate(at.cip);
+        return at.pri != 99; // 99 in PRI: stop the script
+    });
+    return trace_hook ? 1 : 0;
+}
+
+// Test_TraceStop(): removes the hook; how many lines it saw, or -1 when the place was wrong.
+HxCell trace_stop(hoxorion::Amx &amx, hoxorion::Args &) {
+    if (!trace_hook || !amx.remove_debug_hook(*trace_hook)) return -1;
+    trace_hook.reset();
+    return trace_line == "main (t.pwn:5)" ? trace_seen : -1;
+}
 
 HxCell greet(hoxorion::Amx &, hoxorion::Args &args) {
     auto name = args.next_string();
@@ -112,6 +139,20 @@ HxCell post_throw(hoxorion::Amx &, hoxorion::Args &) {
     });
 }
 
+// A typed native: a missing argument and a thrown Error are both logged, and return 0.
+int32_t divide(int32_t a, int32_t b) {
+    if (b == 0) throw hoxorion::Error("division by zero");
+    return a / b;
+}
+
+bool log_file(const std::string &path) {
+    if (!hoxorion::log::to_file(path, 4096, 2)) return false;
+    std::string line(199, 'x');
+    for (int i = 0; i < 100; ++i) hoxorion::log::info(line);
+    hoxorion::log::stop_file();
+    return true;
+}
+
 } // namespace
 
 HX_PLUGIN(TestPlugin,
@@ -124,4 +165,8 @@ HX_PLUGIN(TestPlugin,
     HX_NATIVE("Test_Players", players_seen),
     HX_NATIVE("Test_Post", post_three),
     HX_NATIVE("Test_Throw", throws),
-    HX_NATIVE("Test_PostThrow", post_throw))
+    HX_NATIVE("Test_PostThrow", post_throw),
+    HX_NATIVE("Test_Divide", divide),
+    HX_NATIVE("Test_LogFile", log_file),
+    HX_NATIVE("Test_Trace", trace),
+    HX_NATIVE("Test_TraceStop", trace_stop))

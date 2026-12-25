@@ -13,5 +13,9 @@ crate-type = ["cdylib"]
 [dependencies]
 hoxorion-sdk = { path = "../.." }
 
+# A server in miniature, so `cargo test` calls the natives with no server running.
+[dev-dependencies]
+hoxorion-sdk = { path = "../..", features = ["testing"] }
+
 # Its own workspace, so it builds on its own like a plugin in its own repository would.
 [workspace]

@@ -3,11 +3,13 @@
 //
 // The plugin tests/host.c drives, written against plugin.h alone.
 
+#include <hoxorion/log_file.h>
 #include <hoxorion/plugin.h>
 
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static const HxHostApi *host;
 static HxCell events;
@@ -133,10 +135,32 @@ static HxCell post_three(HxAmx *amx, const HxCell *params) {
     return 1;
 }
 
+/* native Test_Divide(a, b); — a missing argument is logged with where it was called. */
+static HxCell divide(HxAmx *amx, const HxCell *params) {
+    HxCell a, b;
+    if (!hx_arg(host, amx, params, 1, "Test_Divide", &a) || !hx_arg(host, amx, params, 2, "Test_Divide", &b))
+        return 0;
+    return b ? a / b : 0;
+}
+
+/* native Test_LogFile(const path[]); — writes past two rotations, keeping two copies. */
+static HxCell log_file(HxAmx *amx, const HxCell *params) {
+    char path[512];
+    if (params[0] < 1 || host->get_string(amx, params[1], path, sizeof path) < 0) return 0;
+    HxLogFile file;
+    if (!hx_log_file_open(&file, path, 4096, 2)) return 0;
+    char line[200];
+    memset(line, 'x', sizeof line - 1);
+    line[sizeof line - 1] = '\0';
+    for (int i = 0; i < 100; ++i) hx_log_to(host, &file, 2, line);
+    hx_log_file_close(&file);
+    return 1;
+}
+
 HX_EXPORT uint32_t hoxorion_plugin_abi_version(void) { return HX_ABI_VERSION; }
 
 HX_EXPORT bool hoxorion_plugin_load(const HxHostApi *h) {
-    if (!h || h->size < sizeof(HxHostApi)) return false;
+    if (!h || h->size < HX_HOST_API_BASE_SIZE) return false;
     host = h;
     hx_log(host, 2, "c test plugin loaded");
     return true;
@@ -156,6 +180,8 @@ HX_EXPORT void hoxorion_plugin_amx_load(HxAmx *amx) {
     host->register_native(amx, "Test_Events", events_seen);
     host->register_native(amx, "Test_Players", players_seen);
     host->register_native(amx, "Test_Post", post_three);
+    host->register_native(amx, "Test_Divide", divide);
+    host->register_native(amx, "Test_LogFile", log_file);
 }
 
 HX_EXPORT void hoxorion_plugin_amx_unload(HxAmx *amx) { (void)amx; }

@@ -58,21 +58,34 @@
 //! doing slow work on its own thread hands the result back with [`HostApi::post`], and the
 //! server runs it on that thread at its next tick.
 
+pub mod include;
+pub mod log_file;
+#[cfg(feature = "sentry")]
+pub mod report;
 pub mod safe;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 /// Everything a plugin author needs, in one import.
 pub mod prelude {
     pub use crate::Cell;
+    pub use crate::log_file::LogFile;
     pub use crate::safe::{
-        Amx, AmxArray, AmxBuf, AmxRef, AmxStr, Args, CallError, EventArg, LeaveReason, Plugin,
-        ScriptId, Value, log, scripts,
+        Amx, AmxArray, AmxBuf, AmxRef, AmxStr, Args, CallError, EventArg, Instance, LeaveReason,
+        Plugin, ScriptId, ToArg, Value, log, scripts,
     };
-    pub use hoxorion_macros::hoxorion_plugin;
+    pub use hoxorion_macros::{callback, hoxorion_plugin, native};
 }
 
 pub use safe::{Amx as SafeAmx, AmxArray, AmxBuf, AmxRef, AmxStr, Args, Plugin};
 
 use core::ffi::{c_char, c_void};
+
+/// This SDK's version, as plugins built with it report it (`hoxorion_plugin_info`).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[doc(hidden)]
+pub const __VERSION_C: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
 
 /// Contract version. The server refuses a plugin reporting a different value.
 /// Bump on any breaking change to the types or entry points below.
@@ -174,8 +187,34 @@ pub type ScriptIdFn = extern "C" fn(amx: *mut Amx) -> i32;
 pub type ScriptFn = extern "C" fn(id: i32) -> *mut Amx;
 pub type ScriptCountFn = extern "C" fn() -> u32;
 pub type PostTaskFn = extern "C" fn(run: PostFn, user: *mut c_void) -> bool;
+/// [`HostApi::caller`].
+pub type CallerFn = extern "C" fn(amx: *mut Amx, buf: *mut c_char, cap: u32) -> i64;
 pub type PostAfterFn = extern "C" fn(delay_ms: u32, run: PostFn, user: *mut c_void) -> bool;
 pub type LogFn = extern "C" fn(plugin: u32, level: u32, text: *const c_char);
+
+/// The registers at a debug break ([`HostApi::add_debug_hook`]), widened to 64 bits.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Registers {
+    /// The break, as an offset in the code: [`HostApi::locate`] names its line.
+    pub cip: Cell,
+    pub frm: Cell,
+    pub stk: Cell,
+    pub hea: Cell,
+    pub pri: Cell,
+    pub alt: Cell,
+}
+
+/// A debug hook: called at each line the script runs (a script compiled with `-d2` or
+/// `-d3`), with the machine — lent for the call — and its registers. `false` stops the
+/// script; the call into it fails.
+pub type DebugHookFn =
+    extern "C" fn(amx: *mut Amx, at: *const Registers, user: *mut c_void) -> bool;
+/// [`HostApi::add_debug_hook`] and [`HostApi::remove_debug_hook`].
+pub type DebugHookSetFn =
+    extern "C" fn(amx: *mut Amx, hook: DebugHookFn, user: *mut c_void) -> bool;
+/// [`HostApi::locate`].
+pub type LocateFn = extern "C" fn(amx: *mut Amx, address: Cell, buf: *mut c_char, cap: u32) -> i64;
 
 /// The table of host functions the server hands a plugin on load, as ABI-stable function
 /// pointers.
@@ -259,6 +298,26 @@ pub struct HostApi {
     /// here, which is how the server names a plugin's log lines — those from its own threads
     /// too. Pass it to [`HostApi::log`].
     pub plugin: u32,
+
+    /// From inside a native: where the script called it, as lines joined by `\n` — the
+    /// native, then the script's function, file and line, then each caller in turn (names and
+    /// lines when the script was compiled with debug information, `-d3`). Copied into `cap`
+    /// bytes at `buf`, NUL-terminated, cut on a character; returns the WHOLE length in bytes,
+    /// 0 outside a native, -1 for a script that is not one. Script thread only.
+    pub caller: CallerFn,
+
+    /// Calls `hook` with `user` at every line `amx` runs, from now until removed — the base
+    /// of a debugger, a profiler or a coverage tool. The same `hook` and `user` again replace
+    /// it. Inside the hook, `caller` gives the call chain to the line. A script compiled
+    /// without `-d2`/`-d3` has no lines to stop at. Remove it in `amx_unload` at the latest.
+    /// Script thread only.
+    pub add_debug_hook: DebugHookSetFn,
+    /// Removes the hook added with this `hook` and `user`; `false` when there was none.
+    pub remove_debug_hook: DebugHookSetFn,
+    /// `function (file:line)` of a code offset (a [`Registers::cip`]), copied into `cap`
+    /// bytes at `buf` as `caller` does; returns the WHOLE length, 0 for a script without
+    /// debug information, -1 for a handle that is not one.
+    pub locate: LocateFn,
     // ── Fields added later go HERE, at the end, never anywhere else. Each gets a line in
     //    the layout check below and in c/include/hoxorion/plugin.h.
 }
@@ -303,8 +362,24 @@ const _: () = {
     assert!(offset_of!(HostApi, post_after) == 8 + 15 * P);
     assert!(offset_of!(HostApi, plugin) == 8 + 16 * P);
     assert!(HOST_API_BASE_SIZE == 8 + 16 * P + 4);
-    // Padded to the pointer's alignment: 8 + 17 pointers on 64-bit, 8 + 16 + 4 on 32-bit.
-    assert!(size_of::<HostApi>() == (8 + 16 * P + 4).div_ceil(P) * P);
+    // After `plugin`, at the pointer's alignment: 8 + 17 pointers on both widths.
+    assert!(offset_of!(HostApi, caller) == (8 + 16 * P + 4).div_ceil(P) * P);
+    assert!(offset_of!(HostApi, add_debug_hook) == offset_of!(HostApi, caller) + P);
+    assert!(offset_of!(HostApi, remove_debug_hook) == offset_of!(HostApi, caller) + 2 * P);
+    assert!(offset_of!(HostApi, locate) == offset_of!(HostApi, caller) + 3 * P);
+    assert!(size_of::<HostApi>() == offset_of!(HostApi, caller) + 4 * P);
+    assert!(size_of::<Registers>() == 48);
+    assert!(offset_of!(Registers, alt) == 40);
+
+    assert!(offset_of!(NativeInfo, args) == P);
+    assert!(offset_of!(NativeInfo, params) == 2 * P);
+    assert!(offset_of!(NativeInfo, doc) == 3 * P);
+    assert!(size_of::<NativeInfo>() == 4 * P);
+    assert!(offset_of!(PluginInfo, version) == P);
+    assert!(offset_of!(PluginInfo, sdk_version) == 2 * P);
+    assert!(offset_of!(PluginInfo, repository) == 3 * P);
+    assert!(offset_of!(PluginInfo, authors) == 4 * P);
+    assert!(size_of::<PluginInfo>() == 5 * P);
 };
 
 // ── Plugin exports (plugin → server) ────────────────────────────────────────
@@ -336,6 +411,32 @@ pub type PlayerDisconnectFn = unsafe extern "C" fn(player: i32, reason: i32);
 /// of it; it only observes, so what it does cannot change what the scripts are told.
 pub type EventFn = unsafe extern "C" fn(name: *const c_char, args: *const Value, count: u32);
 
+/// Asked before the scripts hear one of the callbacks a plugin may stop (`OnPlayerText`,
+/// `OnPlayerCommandText`, `OnDialogResponse`), with the same arguments as [`EventFn`]. `false`
+/// stops it, as a filterscript run before every other would: the scripts never hear it, a
+/// chat line is not sent, a command counts as handled. Optional.
+pub type FilterFn =
+    unsafe extern "C" fn(name: *const c_char, args: *const Value, count: u32) -> bool;
+
+/// Who the plugin is, for the server's banner when it loads and for bug reports. Every
+/// field is a NUL-terminated string or null; all live as long as the plugin.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PluginInfo {
+    pub name: *const c_char,
+    pub version: *const c_char,
+    /// The SDK it was built with ([`VERSION`], or the C/C++ headers' `HX_SDK_VERSION`).
+    pub sdk_version: *const c_char,
+    pub repository: *const c_char,
+    pub authors: *const c_char,
+}
+
+// SAFETY: the pointers are to static strings, never written.
+unsafe impl Sync for PluginInfo {}
+
+/// Who the plugin is ([`PluginInfo`]). Optional.
+pub type InfoFn = unsafe extern "C" fn() -> *const PluginInfo;
+
 /// The symbol names the server resolves. Only the first two are required.
 pub mod symbols {
     /// Reports the plugin's [`ABI_VERSION`](super::ABI_VERSION).
@@ -356,4 +457,29 @@ pub mod symbols {
     pub const PLAYER_DISCONNECT: &str = "hoxorion_plugin_player_disconnect";
     /// Any callback the server raises.
     pub const EVENT: &str = "hoxorion_plugin_event";
+    /// May stop one of a few callbacks ([`FilterFn`](super::FilterFn)).
+    pub const FILTER: &str = "hoxorion_plugin_filter";
+    /// Who the plugin is ([`InfoFn`](super::InfoFn)).
+    pub const INFO: &str = "hoxorion_plugin_info";
+    /// What the natives are ([`NativesFn`](super::NativesFn)).
+    pub const NATIVES: &str = "hoxorion_plugin_natives";
+    /// The callbacks it calls on the scripts, the same way ([`NativesFn`](super::NativesFn)).
+    pub const CALLBACKS: &str = "hoxorion_plugin_callbacks";
 }
+
+/// One native or callback, described: its name and one letter per argument — `i` a value,
+/// `b` a bool, `f` a `Float:`, `s` a string, `B` a string written then its size, `a` an array
+/// (then its length, for a native), `r` a reference. A null `args`: not described. `params`:
+/// the argument names, comma-separated; `doc`: its documentation. Either may be null.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NativeInfo {
+    pub name: *const c_char,
+    pub args: *const c_char,
+    pub params: *const c_char,
+    pub doc: *const c_char,
+}
+
+/// What the plugin's natives are, for `hoxorion-server include` to write or check its Pawn
+/// include. Optional. The array and its strings live as long as the plugin.
+pub type NativesFn = unsafe extern "C" fn(count: *mut u32) -> *const NativeInfo;

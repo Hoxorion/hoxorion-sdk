@@ -17,8 +17,8 @@ use core::mem::offset_of;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use crate::{
-    CallFn, Cell, CellBitsFn, GetArrayFn, GetCellFn, GetStringFn, HOST_API_BASE_SIZE, HostApi,
-    LogFn, PostAfterFn, PostTaskFn, RegisterNativeFn, ScriptCountFn, ScriptFn, ScriptIdFn,
+    CallFn, CallerFn, Cell, CellBitsFn, GetArrayFn, GetCellFn, GetStringFn, HOST_API_BASE_SIZE,
+    HostApi, LogFn, PostAfterFn, PostTaskFn, RegisterNativeFn, ScriptCountFn, ScriptFn, ScriptIdFn,
     SetArrayFn, SetCellFn, SetStringFn, call_status, value_kind,
 };
 
@@ -43,6 +43,28 @@ const FIRST_READ: usize = 256;
 /// rather than a `static mut`, because [`scripts::post`] and [`log`] run on any thread.
 static HOST: AtomicPtr<HostApi> = AtomicPtr::new(core::ptr::null_mut());
 static HOST_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+static IDENTITY: std::sync::OnceLock<(&'static str, &'static str)> = std::sync::OnceLock::new();
+
+/// Records who the plugin is: its crate name and version. Called by the generated load.
+#[doc(hidden)]
+pub fn set_identity(name: &'static str, version: &'static str) {
+    let _ = IDENTITY.set((name, version));
+}
+
+/// The plugin's crate name and version, as `hoxorion_plugin!` recorded them at load;
+/// `("plugin", "0")` before.
+pub fn identity() -> (&'static str, &'static str) {
+    IDENTITY.get().copied().unwrap_or(("plugin", "0"))
+}
+
+/// Lets queued bug reports go out before the plugin unloads (`sentry` feature); nothing
+/// otherwise. Called by the generated unload.
+#[doc(hidden)]
+pub fn flush_reports() {
+    #[cfg(feature = "sentry")]
+    crate::report::flush(core::time::Duration::from_secs(2));
+}
 
 /// Records the host table. Called by the generated plugin entry point — not by hand.
 ///
@@ -121,6 +143,10 @@ host_fields! {
     log: LogFn,
     post_after: PostAfterFn,
     plugin: u32,
+    caller: CallerFn,
+    add_debug_hook: crate::DebugHookSetFn,
+    remove_debug_hook: crate::DebugHookSetFn,
+    locate: crate::LocateFn,
 }
 
 impl Host {
@@ -147,6 +173,41 @@ impl Host {
 /// produced it. Keep a [`ScriptId`] instead and get the script back with [`scripts::with`].
 pub struct Amx {
     raw: *mut crate::Amx,
+}
+
+type HookBox = Box<dyn FnMut(&Amx, &crate::Registers) -> bool>;
+
+/// A debug hook added with [`Amx::add_debug_hook`]; give it back to
+/// [`Amx::remove_debug_hook`]. Dropped without that, the hook keeps running.
+#[derive(Debug)]
+#[must_use = "a hook not kept can never be removed"]
+pub struct DebugHook {
+    user: *mut core::ffi::c_void,
+    /// The function given to the server, kept to give back the SAME pointer: two mentions
+    /// of one function are not promised the same address, and the server knows a hook by it.
+    hook: crate::DebugHookFn,
+}
+
+// SAFETY: the token is a key, never dereferenced by its holder; it may be kept in a static
+// (behind a lock) and is given back on the script thread, where every host call is made.
+unsafe impl Send for DebugHook {}
+
+extern "C" fn debug_trampoline(
+    amx: *mut crate::Amx,
+    at: *const crate::Registers,
+    user: *mut core::ffi::c_void,
+) -> bool {
+    if at.is_null() || user.is_null() {
+        return true;
+    }
+    catch_logged("a debug hook", || {
+        // SAFETY: `user` is the box `add_debug_hook` made, alive until removed; the server
+        // calls one hook at a time on the script thread, and `at` lives for the call.
+        let hook = unsafe { &mut *user.cast::<HookBox>() };
+        let amx = unsafe { Amx::from_raw(amx) };
+        hook(&amx, unsafe { &*at })
+    })
+    .unwrap_or(true)
 }
 
 /// Why a call into a script or a native did not produce a result.
@@ -210,6 +271,112 @@ impl Amx {
         host()
             .and_then(|h| h.set_cell())
             .is_some_and(|set_cell| set_cell(self.raw, addr, value))
+    }
+
+    /// From inside a native: where the script called it — the native, then the script's
+    /// function, file and line, then each caller in turn. Names and lines need the script
+    /// compiled with debug information (`-d3`); without it, code offsets. Empty outside a
+    /// native, or with a server older than this call.
+    ///
+    /// What a plugin's error message wants: `"Hello_Greet: bad name, in native Hello_Greet,
+    /// called at OnPlayerCommand (mode.pwn:120)"` points at the line to fix.
+    pub fn caller(&self) -> Vec<String> {
+        let Some(caller) = host().and_then(|h| h.caller()) else {
+            return Vec::new();
+        };
+        let mut buf = vec![0u8; FIRST_READ];
+        let whole = caller(
+            self.raw,
+            buf.as_mut_ptr().cast::<c_char>(),
+            FIRST_READ as u32,
+        );
+        let Ok(whole) = usize::try_from(whole) else {
+            return Vec::new();
+        };
+        if whole >= FIRST_READ {
+            if whole >= MAX_STRING {
+                return Vec::new();
+            }
+            buf = vec![0u8; whole + 1];
+            let again = caller(
+                self.raw,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as u32,
+            );
+            if usize::try_from(again).ok() != Some(whole) {
+                return Vec::new();
+            }
+        }
+        buf.truncate(whole);
+        String::from_utf8_lossy(&buf)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// `function (file:line)` of a code offset — the [`Registers::cip`](crate::Registers) a
+    /// debug hook gets. `None` without debug information, or on a server without `locate`.
+    pub fn locate(&self, cip: Cell) -> Option<String> {
+        let locate = host()?.locate()?;
+        let mut buf = vec![0u8; FIRST_READ];
+        let whole = usize::try_from(locate(
+            self.raw,
+            cip,
+            buf.as_mut_ptr().cast(),
+            FIRST_READ as u32,
+        ))
+        .ok()?;
+        if whole == 0 {
+            return None;
+        }
+        if whole >= FIRST_READ {
+            buf = vec![0u8; whole.min(MAX_STRING) + 1];
+            locate(self.raw, cip, buf.as_mut_ptr().cast(), buf.len() as u32);
+        }
+        buf.truncate(whole.min(buf.len() - 1));
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    /// Calls `hook` at every line this script runs, until [`Amx::remove_debug_hook`] — the
+    /// base of a debugger, a profiler or a coverage tool. `hook` gets the script, lent for the
+    /// call (its [`caller`](Amx::caller) is the chain to the line, [`locate`](Amx::locate)
+    /// names it), and the registers; `false` stops the script. A script compiled without
+    /// `-d2`/`-d3` has no lines. A panic in `hook` is caught and logged, and the script goes
+    /// on. `None` on a server without debug hooks.
+    pub fn add_debug_hook(
+        &self,
+        hook: impl FnMut(&Amx, &crate::Registers) -> bool + 'static,
+    ) -> Option<DebugHook> {
+        let add = host()?.add_debug_hook()?;
+        let boxed: Box<HookBox> = Box::new(Box::new(hook));
+        let user = Box::into_raw(boxed).cast::<core::ffi::c_void>();
+        let trampoline: crate::DebugHookFn = debug_trampoline;
+        if add(self.raw, trampoline, user) {
+            Some(DebugHook {
+                user,
+                hook: trampoline,
+            })
+        } else {
+            // SAFETY: refused, so never handed out: ours again.
+            drop(unsafe { Box::from_raw(user.cast::<HookBox>()) });
+            None
+        }
+    }
+
+    /// Removes a hook [`Amx::add_debug_hook`] gave, and frees it. `false` when the server no
+    /// longer had it (the script is not the one it was added to).
+    pub fn remove_debug_hook(&self, hook: DebugHook) -> bool {
+        let Some(remove) = host().and_then(|h| h.remove_debug_hook()) else {
+            return false;
+        };
+        if remove(self.raw, hook.hook, hook.user) {
+            // SAFETY: the server no longer calls it; the box is ours.
+            drop(unsafe { Box::from_raw(hook.user.cast::<HookBox>()) });
+            true
+        } else {
+            // Still possibly in use somewhere: leaked rather than freed under it.
+            false
+        }
     }
 
     /// Reads the string at `addr`.
@@ -527,9 +694,100 @@ pub mod scripts {
         // `Box::into_raw`, and the host calls it exactly once.
         let task = unsafe { Box::from_raw(user.cast::<Box<dyn FnOnce() + Send>>()) };
         // A panic must not unwind into the server's tick.
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
-            super::log::error("a posted task panicked");
+        let _ = super::catch_logged("a posted task", task);
+    }
+}
+
+// ── Panics at the boundary ─────────────────────────────────────────────────
+
+/// Runs `f`; on a panic, its message instead of an unwind.
+///
+/// Unwinding into the server's frames aborts the process, so every entry point runs its body
+/// through here. A bare `catch_unwind` is not enough: it hands back the panic's payload, and
+/// dropping that runs arbitrary `Drop` code — a payload whose `Drop` panics in turn (a
+/// `std::panic::panic_any` with such a type) unwinds out of the very frame meant to stop it.
+///
+/// # Errors
+/// The panic's message (`"(a panic with no message)"` when it carried none).
+pub fn catch<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(a panic with no message)".to_owned());
+        dispose(payload);
+        message
+    })
+}
+
+thread_local! {
+    /// The script handle of the native running on this thread, for what reports a failure
+    /// without being handed it: a panic's message, a bug report.
+    static IN_NATIVE: core::cell::Cell<*mut crate::Amx> = const { core::cell::Cell::new(core::ptr::null_mut()) };
+}
+
+/// Marks a native as running with `raw` until the guard drops. Used by the shims
+/// `hoxorion_plugin!` writes.
+#[doc(hidden)]
+pub fn enter_native(raw: *mut crate::Amx) -> impl Drop {
+    struct Leave(*mut crate::Amx);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            IN_NATIVE.with(|n| n.set(self.0));
         }
+    }
+    Leave(IN_NATIVE.with(|n| n.replace(raw)))
+}
+
+/// Where the script called the native running now (`file:line` of each frame), empty
+/// outside a native or without debug information.
+pub fn script_location() -> Vec<String> {
+    let raw = IN_NATIVE.with(core::cell::Cell::get);
+    if raw.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: set by the shim for the duration of the native, whose handle it is.
+    unsafe { Amx::from_raw(raw) }.caller()
+}
+
+/// The text of a native's panic, with where the script called it.
+#[doc(hidden)]
+pub fn native_panic_text(native: &str, message: &str) -> String {
+    let mut text = format!("native {native} panicked, so it returned 0: {message}");
+    let at = script_location();
+    if !at.is_empty() {
+        text.push_str(" — ");
+        text.push_str(&at.join(", "));
+    }
+    text
+}
+
+/// A native's argument at `position` (counted from 1) was missing or unreadable: logged with
+/// where the script called it, since the script, not the plugin, has the line to fix. Used
+/// by the shims `hoxorion_plugin!` writes; the native then returns 0.
+pub fn missing_argument(amx: &Amx, native: &str, position: usize) {
+    let mut text = format!("{native}: argument {position} is missing or could not be read");
+    let at = amx.caller();
+    if !at.is_empty() {
+        text.push_str(" — ");
+        text.push_str(&at.join(", "));
+    }
+    log::error(&text);
+}
+
+/// [`catch`], with a panic logged under `what` (the entry point it happened in).
+pub fn catch_logged<R>(what: &str, f: impl FnOnce() -> R) -> Option<R> {
+    catch(f)
+        .map_err(|message| log::error(&format!("{what} panicked: {message}")))
+        .ok()
+}
+
+/// Drops a panic payload without letting a panic in its `Drop` escape. One that panics
+/// again is leaked: a few bytes lost beat a server gone.
+fn dispose(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(again) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(again);
     }
 }
 
@@ -770,11 +1028,438 @@ impl<'a> Args<'a> {
     }
 }
 
+/// The table behind `hoxorion_plugin_natives`, built once from `HOXORION_NATIVES`: the
+/// strings it points into are kept alongside, for the life of the plugin.
+pub struct NativeTable {
+    _strings: Vec<std::ffi::CString>,
+    infos: Vec<crate::NativeInfo>,
+}
+
+// SAFETY: the pointers point into `_strings`, owned by the same value and never changed.
+unsafe impl Send for NativeTable {}
+unsafe impl Sync for NativeTable {}
+
+impl NativeTable {
+    pub fn new(natives: &[crate::include::Native]) -> Self {
+        let mut strings = Vec::new();
+        let mut infos = Vec::new();
+        for n in natives {
+            let name = std::ffi::CString::new(n.name).unwrap_or_default();
+            let letters: Vec<u8> = n.args.iter().map(|k| k.letter()).collect();
+            let args = std::ffi::CString::new(letters).unwrap_or_default();
+            let params = std::ffi::CString::new(n.params.join(",")).unwrap_or_default();
+            let doc = std::ffi::CString::new(n.doc.replace('\0', "")).unwrap_or_default();
+            infos.push(crate::NativeInfo {
+                name: name.as_ptr(),
+                args: args.as_ptr(),
+                params: params.as_ptr(),
+                doc: doc.as_ptr(),
+            });
+            strings.extend([name, args, params, doc]);
+        }
+        Self {
+            _strings: strings,
+            infos,
+        }
+    }
+
+    /// For the export: the array, its length written to `count`.
+    ///
+    /// # Safety
+    /// `count` is null or writable.
+    pub unsafe fn export(&self, count: *mut u32) -> *const crate::NativeInfo {
+        if !count.is_null() {
+            unsafe { *count = u32::try_from(self.infos.len()).unwrap_or(0) };
+        }
+        self.infos.as_ptr()
+    }
+}
+
+// ── Typed callbacks ────────────────────────────────────────────────────────
+
+/// A type a callback (`#[callback]`) passes to the script: how it is laid out, and how the
+/// `forward` declares it.
+pub trait ToArg {
+    /// What the argument is in the `forward`.
+    const KIND: crate::include::ArgKind;
+    /// As a value for [`Amx::call_public`].
+    fn to_value(&self) -> Value<'_>;
+}
+
+macro_rules! to_arg_int {
+    ($($t:ty),*) => {$(
+        impl ToArg for $t {
+            const KIND: crate::include::ArgKind = crate::include::ArgKind::Int;
+            fn to_value(&self) -> Value<'_> {
+                Value::Int(*self as Cell)
+            }
+        }
+    )*};
+}
+to_arg_int!(i8, i16, i32, i64, u8, u16, u32);
+
+impl ToArg for bool {
+    const KIND: crate::include::ArgKind = crate::include::ArgKind::Bool;
+    fn to_value(&self) -> Value<'_> {
+        Value::Int(Cell::from(*self))
+    }
+}
+
+impl ToArg for f32 {
+    const KIND: crate::include::ArgKind = crate::include::ArgKind::Float;
+    fn to_value(&self) -> Value<'_> {
+        Value::Float(f64::from(*self))
+    }
+}
+
+impl ToArg for f64 {
+    const KIND: crate::include::ArgKind = crate::include::ArgKind::Float;
+    fn to_value(&self) -> Value<'_> {
+        Value::Float(*self)
+    }
+}
+
+impl ToArg for &str {
+    const KIND: crate::include::ArgKind = crate::include::ArgKind::Str;
+    fn to_value(&self) -> Value<'_> {
+        Value::Str(self)
+    }
+}
+
+impl ToArg for String {
+    const KIND: crate::include::ArgKind = crate::include::ArgKind::Str;
+    fn to_value(&self) -> Value<'_> {
+        Value::Str(self)
+    }
+}
+
+impl ToArg for &[Cell] {
+    const KIND: crate::include::ArgKind = crate::include::ArgKind::Array;
+    fn to_value(&self) -> Value<'_> {
+        Value::Array(self)
+    }
+}
+
+impl ToArg for Vec<Cell> {
+    const KIND: crate::include::ArgKind = crate::include::ArgKind::Array;
+    fn to_value(&self) -> Value<'_> {
+        Value::Array(self)
+    }
+}
+
+/// Calls the callback `name` with `args` on every script reachable now — what
+/// `#[callback]`'s `_all` function does. The result of each script that has it, in order.
+pub fn call_everywhere(name: &str, args: &mut [Value<'_>]) -> Vec<Cell> {
+    let mut out = Vec::new();
+    scripts::each(|amx| {
+        if let Ok(Some(v)) = amx.call_public(name, args) {
+            out.push(v);
+        }
+    });
+    out
+}
+
+// ── Typed natives ──────────────────────────────────────────────────────────
+
+/// A type a native can take as an argument: how it is read, and how it is declared in Pawn.
+/// `#[native]` reads each argument of the function through this.
+pub trait FromArg: Sized {
+    /// What the argument is in the plugin's include.
+    const KIND: crate::include::ArgKind;
+    /// The next argument as `Self`; `None` when it is missing or cannot be read.
+    fn read(args: &mut Args<'_>) -> Option<Self>;
+}
+
+macro_rules! from_arg {
+    ($($ty:ty => $kind:ident, $read:ident;)*) => {$(
+        impl FromArg for $ty {
+            const KIND: crate::include::ArgKind = crate::include::ArgKind::$kind;
+            fn read(args: &mut Args<'_>) -> Option<Self> {
+                args.$read()
+            }
+        }
+    )*};
+}
+
+from_arg! {
+    Cell => Int, next_int;
+    i32 => Int, next_i32;
+    bool => Bool, next_bool;
+    f32 => Float, next_float;
+    f64 => Float, next_f64;
+    AmxStr => Str, next_string;
+    AmxBuf => Buf, next_buffer;
+    AmxArray => Array, next_array;
+    AmxRef => Ref, next_ref;
+}
+
+/// What a native can return: turned into the cell the script gets back.
+///
+/// A float becomes a `Float:` of the script's width; `()` is 1 (done); a `Result`'s `Err` is
+/// logged with where the script called the native, and the script gets 0.
+pub trait IntoReturn {
+    fn into_cell(self, amx: &Amx, native: &str) -> Cell;
+}
+
+impl IntoReturn for Cell {
+    fn into_cell(self, _: &Amx, _: &str) -> Cell {
+        self
+    }
+}
+
+impl IntoReturn for i32 {
+    fn into_cell(self, _: &Amx, _: &str) -> Cell {
+        Cell::from(self)
+    }
+}
+
+impl IntoReturn for u32 {
+    fn into_cell(self, _: &Amx, _: &str) -> Cell {
+        Cell::from(self)
+    }
+}
+
+/// A count or a length; one past what a cell holds (never, in practice) is the largest cell.
+impl IntoReturn for usize {
+    fn into_cell(self, _: &Amx, _: &str) -> Cell {
+        Cell::try_from(self).unwrap_or(Cell::MAX)
+    }
+}
+
+impl IntoReturn for bool {
+    fn into_cell(self, _: &Amx, _: &str) -> Cell {
+        Cell::from(self)
+    }
+}
+
+impl IntoReturn for f32 {
+    fn into_cell(self, amx: &Amx, _: &str) -> Cell {
+        amx.float_cell(f64::from(self))
+    }
+}
+
+impl IntoReturn for f64 {
+    fn into_cell(self, amx: &Amx, _: &str) -> Cell {
+        amx.float_cell(self)
+    }
+}
+
+impl IntoReturn for () {
+    fn into_cell(self, _: &Amx, _: &str) -> Cell {
+        1
+    }
+}
+
+impl<T: IntoReturn, E: core::fmt::Display> IntoReturn for Result<T, E> {
+    fn into_cell(self, amx: &Amx, native: &str) -> Cell {
+        match self {
+            Ok(v) => v.into_cell(amx, native),
+            Err(e) => {
+                let mut text = format!("{native}: {e}");
+                let at = amx.caller();
+                if !at.is_empty() {
+                    text.push_str(" — ");
+                    text.push_str(&at.join(", "));
+                }
+                log::error(&text);
+                0
+            }
+        }
+    }
+}
+
 /// Log lines through the server's logger. Callable from any thread.
 pub mod log {
     use super::{CStr, host};
 
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// How much a plugin says: each level includes the ones above it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(u32)]
+    pub enum Level {
+        Error = 0,
+        Warn = 1,
+        Info = 2,
+        Debug = 3,
+    }
+
+    static LEVEL: AtomicU32 = AtomicU32::new(Level::Debug as u32);
+    /// The plugin's file, set by [`to_file`].
+    static FILE: Mutex<Option<crate::log_file::Writer>> = Mutex::new(None);
+    /// Other places lines go, added by [`add_sink`].
+    static SINKS: Mutex<Vec<(u64, Box<dyn Sink>)>> = Mutex::new(Vec::new());
+    static NEXT_SINK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    /// Somewhere a plugin's lines go besides the server's log: a socket, a database, a
+    /// channel to a thread of its own. Called for every line at the plugin's level, from the
+    /// thread that logged it, one line at a time.
+    pub trait Sink: Send {
+        /// Takes one line. An error stops this sink, said once in the server's log.
+        ///
+        /// # Errors
+        /// The line could not be taken.
+        fn write(&mut self, record: &crate::log_file::Record<'_>) -> std::io::Result<()>;
+
+        /// What it is, for the message when it stops.
+        fn name(&self) -> String {
+            "a log sink".to_owned()
+        }
+    }
+
+    /// Which sink [`add_sink`] added, to remove it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SinkId(u64);
+
+    /// From now on, only lines at `level` or above. Any thread, any time — a plugin can
+    /// hand its scripts a native for it. The server's own `[logs] level` filters after.
+    pub fn set_level(level: Level) {
+        LEVEL.store(level as u32, Ordering::Relaxed);
+    }
+
+    pub fn level() -> Level {
+        match LEVEL.load(Ordering::Relaxed) {
+            0 => Level::Error,
+            1 => Level::Warn,
+            2 => Level::Info,
+            _ => Level::Debug,
+        }
+    }
+
+    /// The variable [`apply_env`] reads.
+    pub const ENV: &str = "HOXORION_PLUGIN_LOG";
+
+    /// Sets the level from `HOXORION_PLUGIN_LOG`, so an operator turns a plugin's debug lines
+    /// on without rebuilding it: `hello=debug,mysql=warn`, with `*=info` for every plugin not
+    /// named. Names are compared without case. Called at load with the plugin's crate name;
+    /// a value that is not a level is said in the log and changes nothing.
+    pub fn apply_env(plugin: &str) {
+        if let Ok(value) = std::env::var(ENV) {
+            match level_in(&value, plugin) {
+                Some(Ok(level)) => set_level(level),
+                Some(Err(bad)) => warn(&format!(
+                    "{ENV}: `{bad}` is not a level (error, warn, info, debug); unchanged"
+                )),
+                None => {}
+            }
+        }
+    }
+
+    /// The level `value` gives `plugin`: its own entry, else `*`. `Err` with the bad word.
+    fn level_in<'a>(value: &'a str, plugin: &str) -> Option<Result<Level, &'a str>> {
+        let mut any = None;
+        for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let (name, level) = entry.split_once('=').unwrap_or(("*", entry));
+            let parsed = match level.trim().to_ascii_lowercase().as_str() {
+                "error" => Ok(Level::Error),
+                "warn" | "warning" => Ok(Level::Warn),
+                "info" => Ok(Level::Info),
+                "debug" | "trace" => Ok(Level::Debug),
+                _ => Err(level.trim()),
+            };
+            let name = name.trim();
+            if name.eq_ignore_ascii_case(plugin) {
+                return Some(parsed);
+            }
+            if name == "*" {
+                any = Some(parsed);
+            }
+        }
+        any
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_environment_names_a_level_per_plugin() {
+        assert_eq!(
+            level_in("hello=debug,*=warn", "Hello"),
+            Some(Ok(Level::Debug))
+        );
+        assert_eq!(
+            level_in("hello=debug,*=warn", "mysql"),
+            Some(Ok(Level::Warn))
+        );
+        assert_eq!(level_in("info", "any"), Some(Ok(Level::Info)));
+        assert_eq!(level_in("mysql=debug", "hello"), None);
+        assert_eq!(level_in("hello=loud", "hello"), Some(Err("loud")));
+    }
+
+    /// Also writes every line to a file of the plugin's own (see [`crate::log_file`]),
+    /// replacing the one before.
+    ///
+    /// # Errors
+    /// The file could not be created or opened; nothing changes then.
+    pub fn to_file(config: crate::log_file::LogFile) -> std::io::Result<()> {
+        let writer = crate::log_file::Writer::open(config)?;
+        *lock(&FILE) = Some(writer);
+        Ok(())
+    }
+
+    /// Stops writing the plugin's file.
+    pub fn stop_file() {
+        *lock(&FILE) = None;
+    }
+
+    /// Also hands every line to `sink`.
+    pub fn add_sink(sink: impl Sink + 'static) -> SinkId {
+        let id = NEXT_SINK.fetch_add(1, Ordering::Relaxed);
+        lock(&SINKS).push((id, Box::new(sink)));
+        SinkId(id)
+    }
+
+    /// Stops handing lines to that sink; `false` if it was not there (or stopped already).
+    pub fn remove_sink(id: SinkId) -> bool {
+        let mut sinks = lock(&SINKS);
+        let before = sinks.len();
+        sinks.retain(|(i, _)| *i != id.0);
+        sinks.len() != before
+    }
+
+    fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn write(level: u32, text: &str) {
+        if level > LEVEL.load(Ordering::Relaxed) {
+            return;
+        }
+        let record = crate::log_file::Record {
+            level: match level {
+                0 => Level::Error,
+                1 => Level::Warn,
+                2 => Level::Info,
+                _ => Level::Debug,
+            },
+            text,
+            time: std::time::SystemTime::now(),
+        };
+        let mut stopped = Vec::new();
+        {
+            let mut file = lock(&FILE);
+            if let Some(Err(e)) = file.as_mut().map(|w| w.write(&record)) {
+                let name = file.as_ref().map(Sink::name).unwrap_or_default();
+                *file = None;
+                stopped.push(format!("{name} stopped being written: {e}"));
+            }
+        }
+        {
+            let mut sinks = lock(&SINKS);
+            sinks.retain_mut(|(_, sink)| match sink.write(&record) {
+                Ok(()) => true,
+                Err(e) => {
+                    stopped.push(format!("{} stopped being written: {e}", sink.name()));
+                    false
+                }
+            });
+        }
+        for note in stopped {
+            to_host(0, &note);
+        }
+        to_host(level, text);
+    }
+
+    fn to_host(level: u32, text: &str) {
         let Some(h) = host() else {
             return;
         };
@@ -802,6 +1487,38 @@ pub mod log {
     }
     pub fn debug(text: &str) {
         write(3, text);
+    }
+
+    /// With the `log` feature: routes the `log` crate here. Called at load by the code
+    /// `hoxorion_plugin!` writes; without the feature, nothing. A plugin that set a logger of
+    /// its own first keeps it.
+    pub fn install_bridge() {
+        #[cfg(feature = "log")]
+        {
+            struct Bridge;
+            impl ::log::Log for Bridge {
+                fn enabled(&self, _: &::log::Metadata<'_>) -> bool {
+                    true
+                }
+                fn log(&self, record: &::log::Record<'_>) {
+                    let text = format!("{}: {}", record.target(), record.args());
+                    write(
+                        match record.level() {
+                            ::log::Level::Error => 0,
+                            ::log::Level::Warn => 1,
+                            ::log::Level::Info => 2,
+                            ::log::Level::Debug | ::log::Level::Trace => 3,
+                        },
+                        &text,
+                    );
+                }
+                fn flush(&self) {}
+            }
+            static BRIDGE: Bridge = Bridge;
+            if ::log::set_logger(&BRIDGE).is_ok() {
+                ::log::set_max_level(::log::LevelFilter::Debug);
+            }
+        }
     }
 
     /// Reads a C string the host handed back.
@@ -875,6 +1592,61 @@ pub trait Plugin: Sized {
     /// with the arguments they get, just before they get it. Only observes: nothing done
     /// here changes what the scripts are told.
     fn on_event(&mut self, _name: &str, _args: &[EventArg<'_>]) {}
+
+    /// Asked before the scripts hear `OnPlayerText`, `OnPlayerCommandText` or
+    /// `OnDialogResponse`; `false` stops it, as a filterscript run before every other would —
+    /// the scripts never hear it, a chat line is not sent, a command counts as handled. Only
+    /// those: what the gamemode must always know (a player joining, leaving) reaches it.
+    /// A plugin that stopped an event does not hear it in `on_event` either.
+    fn allow_event(&mut self, _name: &str, _args: &[EventArg<'_>]) -> bool {
+        true
+    }
+}
+
+/// The plugin's one instance, reachable from anywhere on the script thread — from a native,
+/// or from a task another thread posted. `hoxorion_plugin!` implements it for the plugin type.
+///
+/// ```ignore
+/// #[native("Counter_Add")]
+/// fn add(by: i32) -> i64 {
+///     Counter::with(|c| { c.total += i64::from(by); c.total }).unwrap_or(0)
+/// }
+///
+/// // On a thread of the plugin's own: the result reaches the state on the script thread.
+/// std::thread::spawn(|| {
+///     let found = slow_query();
+///     Counter::post_with(move |c| c.cache = found);
+/// });
+/// ```
+pub trait Instance: Plugin + Send + 'static {
+    #[doc(hidden)]
+    fn __slot() -> &'static std::sync::Mutex<Option<Self>>;
+
+    /// Runs `f` with the plugin. `None` before it loaded, after it unloaded, or when called
+    /// from inside one of its own entry points (`on_event`, `on_tick`, …), which already have
+    /// `&mut self`: that call is skipped and said in the log rather than deadlocking.
+    fn with<R>(f: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        let mut guard = lock_plugin(Self::__slot())?;
+        guard.as_mut().map(f)
+    }
+
+    /// Runs `task` with the plugin on the script thread at the next tick. Callable from any
+    /// thread. `false` if the server is not taking tasks.
+    fn post_with(task: impl FnOnce(&mut Self) + Send + 'static) -> bool {
+        scripts::post(move || {
+            Self::with(task);
+        })
+    }
+
+    /// [`post_with`](Self::post_with), no sooner than `delay` from now.
+    fn post_with_after(
+        delay: core::time::Duration,
+        task: impl FnOnce(&mut Self) + Send + 'static,
+    ) -> bool {
+        scripts::post_after(delay, move || {
+            Self::with(task);
+        })
+    }
 }
 
 /// One argument of an event, as [`Plugin::on_event`] gets it.
@@ -993,6 +1765,71 @@ pub fn lock_plugin<T>(mutex: &std::sync::Mutex<T>) -> Option<PluginGuard<'_, T>>
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_sink_hears_lines_until_it_fails_or_is_removed() {
+        use std::sync::{Arc, Mutex};
+        struct Collect(Arc<Mutex<Vec<String>>>, bool);
+        impl log::Sink for Collect {
+            fn write(&mut self, r: &crate::log_file::Record<'_>) -> std::io::Result<()> {
+                if self.1 && r.text.contains("sink-test-fail") {
+                    return Err(std::io::Error::other("full"));
+                }
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {}", r.level.name(), r.text));
+                Ok(())
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let id = log::add_sink(Collect(seen.clone(), false));
+        let failing = log::add_sink(Collect(Arc::new(Mutex::new(Vec::new())), true));
+        log::warn("sink-test one");
+        log::warn("sink-test-fail");
+        assert!(
+            !log::remove_sink(failing),
+            "a sink that failed is gone already"
+        );
+        assert!(log::remove_sink(id));
+        log::warn("sink-test after");
+        let ours: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("sink-test"))
+            .cloned()
+            .collect();
+        assert_eq!(ours, ["WARN sink-test one", "WARN sink-test-fail"]);
+    }
+    #[test]
+    fn a_panic_is_caught_with_its_message() {
+        assert_eq!(super::catch(|| 7), Ok(7));
+        assert_eq!(
+            super::catch(|| -> () { panic!("boom") }),
+            Err("boom".to_owned())
+        );
+        let n = 3;
+        assert_eq!(
+            super::catch(|| -> () { panic!("formatted {n}") }),
+            Err("formatted 3".to_owned())
+        );
+    }
+
+    /// The payload's own `Drop` panicking must not unwind past the guard.
+    #[test]
+    #[cfg_attr(miri, ignore = "leaks the second payload on purpose (see `dispose`)")]
+    fn a_payload_that_panics_as_it_drops_does_not_escape() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("in the payload's drop");
+            }
+        }
+        let caught = super::catch(|| -> () { std::panic::panic_any(Bomb) });
+        assert_eq!(caught, Err("(a panic with no message)".to_owned()));
+    }
+
     use super::*;
 
     /// Builds a params block the way the server does: [count, arg, arg, …].
@@ -1203,6 +2040,15 @@ mod tests {
         extern "C" fn post_after(_: u32, _: crate::PostFn, _: *mut c_void) -> bool {
             false
         }
+        extern "C" fn caller(_: *mut crate::Amx, _: *mut c_char, _: u32) -> i64 {
+            0
+        }
+        extern "C" fn hook_set(_: *mut crate::Amx, _: crate::DebugHookFn, _: *mut c_void) -> bool {
+            false
+        }
+        extern "C" fn locate(_: *mut crate::Amx, _: Cell, _: *mut c_char, _: u32) -> i64 {
+            0
+        }
         HostApi {
             abi_version: crate::ABI_VERSION,
             size: size as u32,
@@ -1223,6 +2069,59 @@ mod tests {
             log,
             post_after,
             plugin: 0,
+            caller,
+            add_debug_hook: hook_set,
+            remove_debug_hook: hook_set,
+            locate,
+        }
+    }
+
+    /// A line reaches the host's `log` at its level, under the plugin's number, unless the
+    /// plugin's level is below it; with the `log` feature, the `log` crate's lines too.
+    #[test]
+    fn lines_reach_the_host_as_the_level_allows() {
+        static SEEN: std::sync::Mutex<Vec<(u32, u32, String)>> = std::sync::Mutex::new(Vec::new());
+        extern "C" fn capture(plugin: u32, level: u32, text: *const c_char) {
+            let text = unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned();
+            SEEN.lock().unwrap().push((plugin, level, text));
+        }
+        let mut host = table(core::mem::size_of::<HostApi>());
+        host.log = capture;
+        host.plugin = 7;
+        let host: &'static HostApi = Box::leak(Box::new(host));
+        assert!(unsafe { set_host(host) });
+        let seen = || SEEN.lock().unwrap().clone();
+
+        super::log::info("plain");
+        assert!(seen().contains(&(7, 2, "plain".to_owned())));
+        super::log::set_level(super::log::Level::Warn);
+        super::log::info("held back");
+        super::log::warn("let through");
+        super::log::set_level(super::log::Level::Debug);
+        assert!(
+            !seen().iter().any(|(_, _, t)| t == "held back"),
+            "{:?}",
+            seen()
+        );
+        assert!(seen().contains(&(7, 1, "let through".to_owned())));
+
+        #[cfg(feature = "log")]
+        {
+            super::log::install_bridge();
+            ::log::warn!(target: "driver", "pool exhausted");
+            ::log::trace!(target: "driver", "fine detail");
+            assert!(
+                seen().contains(&(7, 1, "driver: pool exhausted".to_owned())),
+                "{:?}",
+                seen()
+            );
+            assert!(
+                !seen().iter().any(|(_, _, t)| t.contains("fine detail")),
+                "trace stays below the bridge's Debug ceiling: {:?}",
+                seen()
+            );
         }
     }
 
@@ -1248,5 +2147,58 @@ mod tests {
             size: HOST_API_BASE_SIZE,
         };
         assert!(whole.log().is_some());
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod debug_hook_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[test]
+    fn a_debug_hook_sees_lines_can_stop_and_is_freed_when_removed() {
+        let server = crate::testing::Server::start();
+        unsafe { set_host(server.table()) };
+        let script = server.script(32);
+        script.set_line(16, "run (mode.pwn:12)");
+        let amx = unsafe { Amx::from_raw(script.amx()) };
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&seen);
+        let hook = amx
+            .add_debug_hook(move |amx, at| {
+                log.borrow_mut().push(amx.locate(at.cip));
+                at.pri != 99
+            })
+            .expect("added");
+        let at = |pri| crate::Registers {
+            cip: 16,
+            pri,
+            ..Default::default()
+        };
+        assert!(script.step(at(1)));
+        assert!(!script.step(at(99)), "false stops the script");
+        assert_eq!(
+            *seen.borrow(),
+            vec![Some("run (mode.pwn:12)".to_owned()); 2]
+        );
+        assert_eq!(Rc::strong_count(&seen), 2, "the hook holds its closure");
+        assert!(amx.remove_debug_hook(hook));
+        assert_eq!(Rc::strong_count(&seen), 1, "removed, the closure is freed");
+        assert!(script.step(at(99)), "no hook, nothing stops it");
+    }
+
+    #[test]
+    fn a_hook_that_panics_lets_the_script_go_on() {
+        let server = crate::testing::Server::start();
+        unsafe { set_host(server.table()) };
+        let script = server.script(32);
+        let amx = unsafe { Amx::from_raw(script.amx()) };
+        let hook = amx
+            .add_debug_hook(|_, _| panic!("a hook that goes wrong"))
+            .unwrap();
+        assert!(script.step(crate::Registers::default()));
+        assert!(server.logged("a debug hook panicked"));
+        assert!(amx.remove_debug_hook(hook));
     }
 }

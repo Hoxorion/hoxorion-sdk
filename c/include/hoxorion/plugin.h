@@ -21,6 +21,27 @@
 //   void     hoxorion_plugin_event(const char *name, const HxValue *args, uint32_t count);
 //                any callback the server raises, with its arguments (CELL or STRING);
 //                it only observes
+//   bool     hoxorion_plugin_filter(const char *name, const HxValue *args, uint32_t count);
+//                asked before the scripts hear OnPlayerText, OnPlayerCommandText or
+//                OnDialogResponse; false stops it, as a filterscript run first would (the
+//                line is not sent, the command counts as handled)
+//   const HxNativeInfo *hoxorion_plugin_natives(uint32_t *count);
+//                what the natives are, for `hoxorion-server include` to write or check the
+//                plugin's Pawn include (see HxNativeInfo)
+//   const HxPluginInfo *hoxorion_plugin_info(void);
+//                who the plugin is, for the server's banner (HX_PLUGIN_INFO writes it)
+//   const HxNativeInfo *hoxorion_plugin_callbacks(uint32_t *count);
+//                the callbacks it calls on the scripts, for the include's `forward`s
+//
+// Lifetimes (the README's "How long each pointer lives" has the whole table):
+//   - the host table lives until the plugin unloads;
+//   - a script handle is valid for the call it came in (or, from script(id), until the entry
+//     point it was asked in returns). Kept past it, every function refuses it: keep the
+//     script's id instead;
+//   - what the plugin passes (text, HxValue, buffers) needs to live only for that call;
+//   - the user of post/post_after is the plugin's until its task runs;
+//   - HxPluginInfo and HxNativeInfo, with their strings, must live until the plugin unloads.
+// Names (natives, callbacks, arguments) are Pawn names, at most 63 bytes, or are refused.
 //
 // HX_EXPORT marks them. Every function in the host table may be called only on the
 // server's script thread (inside a native or one of the functions above), except `post`
@@ -43,6 +64,15 @@ extern "C" {
 
 /* The contract version. The server refuses a plugin that reports another. */
 #define HX_ABI_VERSION 1u
+
+#ifdef __cplusplus
+#define HX_EXTERN_C extern "C"
+#else
+#define HX_EXTERN_C
+#endif
+
+/* The SDK these headers are, as a plugin built with them reports it (HxPluginInfo). */
+#define HX_SDK_VERSION "0.1.0"
 
 #if defined(_WIN32)
 #define HX_EXPORT __declspec(dllexport)
@@ -93,6 +123,16 @@ enum { HX_LEAVE_TIMEOUT = 0, HX_LEAVE_QUIT = 1, HX_LEAVE_KICKED = 2 };
 /* A task for the script thread. */
 typedef void (*HxPostFn)(void *user);
 
+/* The registers at a debug break, widened to 64 bits. `cip` is the break as a code offset:
+ * locate() names its line. */
+typedef struct HxRegisters {
+    HxCell cip, frm, stk, hea, pri, alt;
+} HxRegisters;
+
+/* A debug hook: called at each line the script runs (compiled with -d2 or -d3), with the
+ * script — lent for the call — and its registers. Returning false stops the script. */
+typedef bool (*HxDebugHookFn)(HxAmx *amx, const HxRegisters *at, void *user);
+
 /* The table the server hands a plugin on load. Append-only: `size` says how much of it
  * this server built, and a field past it must not be used (see HX_HAS). */
 typedef struct HxHostApi {
@@ -125,6 +165,20 @@ typedef struct HxHostApi {
     bool (*post_after)(uint32_t delay_ms, HxPostFn run, void *user);
     /* Who this table was given to: each plugin gets its own. */
     uint32_t plugin;
+    /* From inside a native: where the script called it, lines joined by '\n' (the native,
+     * then function, file and line, then each caller; names and lines with -d3). Copied into
+     * `cap` bytes at `buf`, NUL-terminated; returns the whole length, 0 outside a native, -1
+     * for a bad script. Script thread only. Check HX_HAS(host, caller) first. */
+    int64_t (*caller)(HxAmx *amx, char *buf, uint32_t cap);
+    /* Calls `hook` with `user` at every line `amx` runs until removed (a debugger, a profiler,
+     * a coverage tool); the same hook and user again replace it. Inside it, caller() gives
+     * the chain to the line. Remove it in hoxorion_plugin_amx_unload at the latest. Script
+     * thread only; check HX_HAS(host, add_debug_hook). */
+    bool (*add_debug_hook)(HxAmx *amx, HxDebugHookFn hook, void *user);
+    bool (*remove_debug_hook)(HxAmx *amx, HxDebugHookFn hook, void *user);
+    /* "function (file:line)" of a code offset (HxRegisters.cip), copied as caller() does;
+     * returns the whole length, 0 without debug information, -1 for a bad script. */
+    int64_t (*locate)(HxAmx *amx, HxCell address, char *buf, uint32_t cap);
     /* Fields added later go here, at the end. */
 } HxHostApi;
 
@@ -147,7 +201,49 @@ HX_STATIC_ASSERT(offsetof(HxHostApi, register_native) == 8, "HxHostApi layout");
 HX_STATIC_ASSERT(offsetof(HxHostApi, log) == 8 + 14 * sizeof(void *), "HxHostApi layout");
 HX_STATIC_ASSERT(offsetof(HxHostApi, post_after) == 8 + 15 * sizeof(void *), "HxHostApi layout");
 HX_STATIC_ASSERT(offsetof(HxHostApi, plugin) == 8 + 16 * sizeof(void *), "HxHostApi layout");
-HX_STATIC_ASSERT(sizeof(HxHostApi) == (8 + 16 * sizeof(void *) + 4 + sizeof(void *) - 1) / sizeof(void *) * sizeof(void *), "HxHostApi layout");
+HX_STATIC_ASSERT(offsetof(HxHostApi, caller) == (8 + 16 * sizeof(void *) + 4 + sizeof(void *) - 1) / sizeof(void *) * sizeof(void *), "HxHostApi layout");
+HX_STATIC_ASSERT(offsetof(HxHostApi, locate) == offsetof(HxHostApi, caller) + 3 * sizeof(void *), "HxHostApi layout");
+HX_STATIC_ASSERT(sizeof(HxHostApi) == offsetof(HxHostApi, caller) + 4 * sizeof(void *), "HxHostApi layout");
+HX_STATIC_ASSERT(sizeof(HxRegisters) == 48, "HxRegisters layout");
+
+/* The part of HxHostApi every server provides: check `size` against this in
+ * hoxorion_plugin_load, not sizeof(HxHostApi), so a plugin built against a newer header still
+ * loads on an older server — and test each later field with HX_HAS before using it. */
+#define HX_HOST_API_BASE_SIZE (offsetof(HxHostApi, plugin) + sizeof(uint32_t))
+
+/* One native, described for hoxorion_plugin_natives — or one callback the plugin calls on
+ * the scripts, for hoxorion_plugin_callbacks. `args` has one letter per argument: 'i' a value,
+ * 'b' a bool, 'f' a Float:, 's' a string, 'B' a string written then its size, 'a' an array
+ * (then its length, for a native), 'r' a reference. NULL: not described (its include line is
+ * written without arguments and never checked). `params`: the argument names, comma-separated;
+ * `doc`: its documentation, written above it in the include. Both may be NULL. */
+typedef struct HxNativeInfo {
+    const char *name;
+    const char *args;
+    const char *params;
+    const char *doc;
+} HxNativeInfo;
+
+/* Who the plugin is, for the server's banner when it loads and for bug reports. Each field a
+ * string or NULL, living as long as the plugin. HX_PLUGIN_INFO writes the export. */
+typedef struct HxPluginInfo {
+    const char *name;
+    const char *version;
+    const char *sdk_version;
+    const char *repository;
+    const char *authors;
+} HxPluginInfo;
+
+HX_STATIC_ASSERT(offsetof(HxPluginInfo, authors) == 4 * sizeof(void *), "HxPluginInfo layout");
+HX_STATIC_ASSERT(sizeof(HxPluginInfo) == 5 * sizeof(void *), "HxPluginInfo layout");
+HX_STATIC_ASSERT(sizeof(HxNativeInfo) == 4 * sizeof(void *), "HxNativeInfo layout");
+
+/* Exports hoxorion_plugin_info: HX_PLUGIN_INFO("mysql", "1.2.0", "https://…", "Ana"). */
+#define HX_PLUGIN_INFO(name, version, repository, authors)                                      \
+    HX_EXTERN_C HX_EXPORT const HxPluginInfo *hoxorion_plugin_info(void) {                     \
+        static const HxPluginInfo info = {name, version, HX_SDK_VERSION, repository, authors};  \
+        return &info;                                                                          \
+    }
 
 /* A log line under this plugin's name. */
 static inline void hx_log(const HxHostApi *host, uint32_t level, const char *text) {
@@ -179,6 +275,61 @@ static inline double hx_cell_to_float(HxCell cell, uint32_t bits) {
     float value;
     memcpy(&value, &low, sizeof value);
     return (double)value;
+}
+
+/* From inside a native: where the script called it, as lines joined by '\n' (see
+ * HxHostApi.caller), into `buf`. Returns the whole length; 0 outside a native or with a
+ * server older than this call. */
+static inline int64_t hx_caller(const HxHostApi *host, HxAmx *amx, char *buf, uint32_t cap) {
+    if (cap > 0 && buf) buf[0] = '\0';
+    if (!HX_HAS(host, caller)) return 0;
+    return host->caller(amx, buf, cap);
+}
+
+/* Argument `position` (from 1) of a native into `*out`. A missing one is logged — the native,
+ * the position, and where the script called it, which is the line to fix — and false comes
+ * back; return 0 then:
+ *
+ *     HxCell a, b;
+ *     if (!hx_arg(host, amx, params, 1, "C_Add", &a) || !hx_arg(host, amx, params, 2, "C_Add", &b))
+ *         return 0;
+ */
+static inline bool hx_arg(const HxHostApi *host, HxAmx *amx, const HxCell *params,
+                          uint32_t position, const char *native, HxCell *out) {
+    if (params && position >= 1 && params[0] >= (HxCell)position) {
+        *out = params[position];
+        return true;
+    }
+    char where[512];
+    hx_caller(host, amx, where, sizeof where);
+    for (char *c = where; *c; ++c)
+        if (*c == '\n') *c = ',';
+    char line[768];
+    int n = 0;
+    const char *p = native ? native : "a native";
+    /* Built by hand: snprintf would pull stdio into every plugin for one message. */
+    while (*p && n < 200) line[n++] = *p++;
+    const char *mid = ": argument ";
+    for (p = mid; *p; ++p) line[n++] = *p;
+    char digits[12];
+    int d = 0;
+    uint32_t v = position;
+    do {
+        digits[d++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v && d < 11);
+    while (d) line[n++] = digits[--d];
+    const char *tail = " is missing";
+    for (p = tail; *p; ++p) line[n++] = *p;
+    if (where[0]) {
+        line[n++] = ' ';
+        line[n++] = '-';
+        line[n++] = ' ';
+        for (p = where; *p && n < (int)sizeof line - 1; ++p) line[n++] = *p;
+    }
+    line[n] = '\0';
+    hx_log(host, 0, line);
+    return false;
 }
 
 /* Builders for HxValue. */

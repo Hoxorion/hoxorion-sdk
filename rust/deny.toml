@@ -1,0 +1,42 @@
+# Policy checked by `cargo deny --all-features check`.
+#
+# The SDK is Apache-2.0 and is compiled into every plugin: whatever it brings has to allow
+# that, so the list below is what the dependency graph holds today, all of it permissive.
+# A dependency under anything else — copyleft, or no license — fails the check instead of
+# arriving unnoticed with an update. Checked with every feature on (`sentry` included).
+
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "MIT-0",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "Unlicense",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+# The examples and the fuzz harness are not published and need no license check.
+[licenses.private]
+ignore = true
+
+[advisories]
+# RustSec, the database `cargo audit` reads.
+yanked = "deny"
+
+[bans]
+# Two versions of one crate are common and no defect: reported, not failed.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
