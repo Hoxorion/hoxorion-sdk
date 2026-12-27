@@ -86,7 +86,9 @@ impl Parse for PluginDecl {
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
-                        format!("unknown key `{other}` — expected `plugin`, `natives` or `callbacks`"),
+                        format!(
+                            "unknown key `{other}` — expected `plugin`, `natives` or `callbacks`"
+                        ),
                     ));
                 }
             }
@@ -136,7 +138,10 @@ fn doc_of(attrs: &[syn::Attribute]) -> String {
     for attr in attrs {
         if let syn::Meta::NameValue(nv) = &attr.meta
             && nv.path.is_ident("doc")
-            && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }) = &nv.value
+            && let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(text),
+                ..
+            }) = &nv.value
         {
             let line = text.value();
             lines.push(line.strip_prefix(' ').unwrap_or(&line).to_owned());
@@ -303,7 +308,9 @@ pub fn callback(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
     let vars: Vec<&syn::Pat> = args.iter().map(|a| &*a.pat).collect();
     let values = quote!(&mut [#(::hoxorion_sdk::safe::ToArg::to_value(&#vars)),*]);
-    let kinds = types.iter().map(|ty| quote!(<#ty as ::hoxorion_sdk::safe::ToArg>::KIND));
+    let kinds = types
+        .iter()
+        .map(|ty| quote!(<#ty as ::hoxorion_sdk::safe::ToArg>::KIND));
     let vis = &func.vis;
     let attrs = &func.attrs;
     let doc = doc_of(attrs);
@@ -368,7 +375,10 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
         .iter()
         .filter_map(|path| {
             let last = path.segments.last()?;
-            Some(sibling(path, format_ident!("__HOXORION_CALLBACK_{}", last.ident)))
+            Some(sibling(
+                path,
+                format_ident!("__HOXORION_CALLBACK_{}", last.ident),
+            ))
         })
         .collect();
 

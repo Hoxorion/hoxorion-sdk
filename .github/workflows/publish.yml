@@ -48,7 +48,7 @@ jobs:
           }
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test
 
       # A rerun after a half-way failure skips what is already up: a version is published once.
       - name: Publish hoxorion-macros
@@ -72,5 +72,5 @@ jobs:
               "https://crates.io/api/v1/crates/hoxorion-sdk/${TAG#v}" > /dev/null 2>&1; then
             echo "hoxorion-sdk ${TAG#v} is already on crates.io"
           else
-            cargo publish --locked
+            cargo publish
           fi

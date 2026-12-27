@@ -401,8 +401,7 @@ int main(int argc, char **argv) {
     CHECK(script.done_sum == 40);
 
     if (cpp) {
-        bool (*filter)(const char *, const HxValue *, uint32_t) =
-            (bool (*)(const char *, const HxValue *, uint32_t))dlsym(plugin, "hoxorion_plugin_filter");
+        SYMBOL(bool, filter, (const char *, const HxValue *, uint32_t));
         CHECK(filter != NULL);
         if (filter) {
             HxValue yes[2] = {hx_cell(1), hx_string("yes")}, no[2] = {hx_cell(1), hx_string("no")};
