@@ -58,10 +58,11 @@ pub fn identity() -> (&'static str, &'static str) {
     IDENTITY.get().copied().unwrap_or(("plugin", "0"))
 }
 
-/// Lets queued bug reports go out before the plugin unloads (`sentry` feature); nothing
-/// otherwise. Called by the generated unload.
+/// Lets what is still queued out before the plugin unloads: the lines for the plugin's
+/// file, and bug reports (`sentry` feature). Called by the generated unload.
 #[doc(hidden)]
-pub fn flush_reports() {
+pub fn before_unload() {
+    log::stop_file();
     #[cfg(feature = "sentry")]
     crate::report::flush(core::time::Duration::from_secs(2));
 }
@@ -1287,7 +1288,7 @@ pub mod log {
 
     static LEVEL: AtomicU32 = AtomicU32::new(Level::Debug as u32);
     /// The plugin's file, set by [`to_file`].
-    static FILE: Mutex<Option<crate::log_file::Writer>> = Mutex::new(None);
+    static FILE: Mutex<Option<crate::log_file::FileQueue>> = Mutex::new(None);
     /// Other places lines go, added by [`add_sink`].
     static SINKS: Mutex<Vec<(u64, Box<dyn Sink>)>> = Mutex::new(Vec::new());
     static NEXT_SINK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1386,19 +1387,37 @@ pub mod log {
     }
 
     /// Also writes every line to a file of the plugin's own (see [`crate::log_file`]),
-    /// replacing the one before.
+    /// replacing the one before. The file is written on a thread of its own: logging only
+    /// queues the line, so the disk never holds up the thread that logged.
     ///
     /// # Errors
-    /// The file could not be created or opened; nothing changes then.
+    /// The file could not be created or opened, or its thread not started; nothing changes
+    /// then.
     pub fn to_file(config: crate::log_file::LogFile) -> std::io::Result<()> {
-        let writer = crate::log_file::Writer::open(config)?;
-        *lock(&FILE) = Some(writer);
+        let queue = crate::log_file::FileQueue::start(config)?;
+        // The one before finishes its lines outside the lock.
+        let before = lock(&FILE).replace(queue);
+        drop(before);
         Ok(())
     }
 
-    /// Stops writing the plugin's file.
+    /// Stops writing the plugin's file, once the lines already logged are in it.
     pub fn stop_file() {
-        *lock(&FILE) = None;
+        let file = lock(&FILE).take();
+        drop(file);
+    }
+
+    /// Waits until every line logged so far is in the plugin's file. Nothing to wait for
+    /// without one. The SDK calls it at unload; a plugin calls it before reading its own file.
+    pub fn flush() {
+        if let Some(file) = lock(&FILE).as_ref() {
+            file.flush();
+        }
+    }
+
+    /// Said by the file's thread when the file stops being written.
+    pub(crate) fn stopped(note: &str) {
+        to_host(0, note);
     }
 
     /// Also hands every line to `sink`.
@@ -1436,11 +1455,13 @@ pub mod log {
         };
         let mut stopped = Vec::new();
         {
+            // Only queued here; a file that stopped said why from its own thread.
             let mut file = lock(&FILE);
-            if let Some(Err(e)) = file.as_mut().map(|w| w.write(&record)) {
-                let name = file.as_ref().map(Sink::name).unwrap_or_default();
+            if file
+                .as_ref()
+                .is_some_and(|f| !f.send(record.level, text, record.time))
+            {
                 *file = None;
-                stopped.push(format!("{name} stopped being written: {e}"));
             }
         }
         {

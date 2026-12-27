@@ -25,7 +25,7 @@ The first release.
   after a delay; every task accepted runs exactly once, including at shutdown.
 - Logging to the server's log under the plugin's name, from any thread; in Rust, a bridge
   for the `log` crate, levels from `HOXORION_PLUGIN_LOG`, and files of the plugin's own,
-  rotated by size and optionally kept as `.gz`.
+  rotated by size, written on a thread of their own, and optionally kept as `.gz`.
 - Where a native was called from, by script file and line, and a hook to follow a script
   line by line.
 - The plugin's include file, written from its natives and callbacks with their

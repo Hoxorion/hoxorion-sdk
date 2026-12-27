@@ -14,6 +14,8 @@
 //! Past `rotate_at` bytes the file becomes `mysql.log.1`, the `.1` before it `.2`, and so on;
 //! the oldest past `keep` is deleted. With the `gzip` feature, `.compress()` keeps the rotated
 //! copies as `mysql.log.1.gz`, …, compressed on a thread of their own so no log call waits.
+//! The file itself is written on a thread of its own too: a log call only queues the line,
+//! and `log::flush()` waits until what was logged is in the file (the SDK does at unload).
 //! Lines carry the time in UTC, so files from servers in different zones line up; `.format`
 //! changes how a line is written ([`plain`], the default, or [`json`], or a function of the
 //! plugin's own), and `.template("{time} | {level:>5} | {text}")` from a template
@@ -22,7 +24,7 @@
 
 use crate::safe::log::Level;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -288,10 +290,13 @@ impl LogFile {
     }
 }
 
-/// The open file and how much it holds.
+/// The open file and how much it holds. Lines collect in a buffer, written out by [`flush`]
+/// (or when the buffer fills), so a burst of lines costs one write, not one each.
+///
+/// [`flush`]: Writer::flush
 pub(crate) struct Writer {
     config: LogFile,
-    file: File,
+    file: BufWriter<File>,
     size: u64,
     /// The copy being compressed, finished before the next rotation renames it.
     #[cfg(feature = "gzip")]
@@ -310,7 +315,7 @@ impl Writer {
         let size = file.metadata()?.len();
         Ok(Self {
             config,
-            file,
+            file: BufWriter::new(file),
             size,
             #[cfg(feature = "gzip")]
             compressing: None,
@@ -339,11 +344,18 @@ impl Writer {
         PathBuf::from(name)
     }
 
+    /// Writes out what the buffer holds.
+    pub(crate) fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+
     fn rotate(&mut self) -> std::io::Result<()> {
+        // What the buffer holds belongs to the file being rotated out.
+        self.file.flush()?;
         let path = self.config.path.clone();
         if self.config.keep == 0 {
             // Nothing kept: the same file, emptied.
-            self.file = File::create(&path)?;
+            self.file = BufWriter::new(File::create(&path)?);
             self.size = 0;
             return Ok(());
         }
@@ -361,7 +373,7 @@ impl Writer {
         }
         let first = self.numbered(1, false);
         fs::rename(&path, &first)?;
-        self.file = OpenOptions::new().create(true).append(true).open(&path)?;
+        self.file = BufWriter::new(OpenOptions::new().create(true).append(true).open(&path)?);
         self.size = 0;
         #[cfg(feature = "gzip")]
         if gz {
@@ -388,14 +400,113 @@ impl Writer {
     }
 }
 
-impl crate::safe::log::Sink for Writer {
-    fn write(&mut self, record: &Record<'_>) -> std::io::Result<()> {
-        Writer::write(self, record)
+/// What the file's thread is handed.
+enum Message {
+    Line {
+        level: Level,
+        text: String,
+        time: SystemTime,
+    },
+    /// Write out everything before this, then answer.
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+/// The plugin's file, written on a thread of its own: logging only queues the line, so a
+/// slow disk or a burst of lines never holds up the thread that logged — the script thread
+/// above all. The queue is bounded; when full, logging waits for room rather than losing a
+/// line. Dropping it writes out what is queued and ends the thread.
+pub(crate) struct FileQueue {
+    sender: Option<std::sync::mpsc::SyncSender<Message>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FileQueue {
+    /// Lines waiting at most; past it, logging waits.
+    const CAPACITY: usize = 4096;
+
+    /// Opens the file here, so a path that cannot be written is refused at once, and starts
+    /// its thread.
+    pub(crate) fn start(config: LogFile) -> std::io::Result<Self> {
+        let writer = Writer::open(config)?;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(Self::CAPACITY);
+        let thread = std::thread::Builder::new()
+            .name("hoxorion-log-file".to_owned())
+            .spawn(move || run(writer, &receiver))?;
+        Ok(Self {
+            sender: Some(sender),
+            thread: Some(thread),
+        })
     }
 
-    fn name(&self) -> String {
-        format!("the plugin's log file {}", self.path().display())
+    /// Queues a line; `false` once the file stopped being written (said already).
+    pub(crate) fn send(&self, level: Level, text: &str, time: SystemTime) -> bool {
+        self.sender.as_ref().is_some_and(|s| {
+            s.send(Message::Line {
+                level,
+                text: text.to_owned(),
+                time,
+            })
+            .is_ok()
+        })
     }
+
+    /// Waits until every line queued so far is in the file.
+    pub(crate) fn flush(&self) {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        if self
+            .sender
+            .as_ref()
+            .is_some_and(|s| s.send(Message::Flush(done)).is_ok())
+        {
+            let _ = wait.recv();
+        }
+    }
+}
+
+impl Drop for FileQueue {
+    fn drop(&mut self) {
+        // Closing the queue lets the thread write out the rest and end.
+        drop(self.sender.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The file's thread: takes what is queued, writes it, and writes the buffer out each time
+/// the queue runs dry. A write that fails stops the file, said once in the server's log.
+fn run(mut writer: Writer, receiver: &std::sync::mpsc::Receiver<Message>) {
+    let name = format!("the plugin's log file {}", writer.path().display());
+    let fail = |e: &std::io::Error| {
+        crate::safe::log::stopped(&format!("{name} stopped being written: {e}"))
+    };
+    while let Ok(first) = receiver.recv() {
+        let mut next = Some(first);
+        while let Some(message) = next {
+            let done = match message {
+                Message::Line { level, text, time } => writer
+                    .write(&Record {
+                        level,
+                        text: &text,
+                        time,
+                    })
+                    .map(|()| None),
+                Message::Flush(done) => writer.flush().map(|()| Some(done)),
+            };
+            match done {
+                Ok(Some(done)) => {
+                    let _ = done.send(());
+                }
+                Ok(None) => {}
+                Err(e) => return fail(&e),
+            }
+            next = receiver.try_recv().ok();
+        }
+        if let Err(e) = writer.flush() {
+            return fail(&e);
+        }
+    }
+    let _ = writer.flush();
 }
 
 /// `from` gzip-compressed into `to`, through a temporary name so a half-written copy never
@@ -493,6 +604,7 @@ mod tests {
             Writer::open(LogFile::new(&path).format(|r| format!("{} {}", r.level.name(), r.text)))
                 .unwrap();
         sink.write(&rec(Level::Debug, "hi")).unwrap();
+        sink.flush().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "DEBUG hi\n");
         let _ = fs::remove_dir_all(&d);
     }
@@ -567,6 +679,7 @@ mod tests {
         for _ in 0..20 {
             sink.write(&rec(Level::Info, &line)).unwrap();
         }
+        sink.flush().unwrap();
         let size = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         let numbered = |n: u32| PathBuf::from(format!("{}.{n}", path.display()));
         assert!(size(&path) <= 4096 && size(&path) > 0);
@@ -589,6 +702,7 @@ mod tests {
         for _ in 0..10 {
             sink.write(&rec(Level::Warn, &"y".repeat(1000))).unwrap();
         }
+        sink.flush().unwrap();
         assert!(fs::metadata(&path).unwrap().len() <= 4096);
         assert!(!PathBuf::from(format!("{}.1", path.display())).exists());
         let _ = fs::remove_dir_all(&d);
@@ -602,6 +716,7 @@ mod tests {
         fs::write(&path, "z".repeat(4080)).unwrap();
         let mut sink = Writer::open(LogFile::new(&path).rotate_at(4096).keep(1)).unwrap();
         sink.write(&rec(Level::Info, "after")).unwrap();
+        sink.flush().unwrap();
         // 4080 bytes already there + this line pass 4096: the old content rotated out.
         assert_eq!(
             fs::read_to_string(PathBuf::from(format!("{}.1", path.display())))

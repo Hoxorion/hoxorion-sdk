@@ -475,7 +475,7 @@ pub fn hoxorion_plugin(input: TokenStream) -> TokenStream {
                 {
                     ::hoxorion_sdk::safe::Plugin::on_unload(__plugin);
                 }
-                ::hoxorion_sdk::safe::flush_reports();
+                ::hoxorion_sdk::safe::before_unload();
             });
         }
 

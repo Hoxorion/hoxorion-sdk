@@ -67,7 +67,8 @@ an `Err` is logged with the script's file and line, and the script gets 0.
 Logging: `log::info`/`warn`/`error`/`debug` go to the server's log under the plugin's name.
 `log::set_level` changes how much is said, at any time. `log::to_file(LogFile::new(
 "logs/plugins/name.log").rotate_at(bytes).keep(copies))` also keeps a file of the plugin's
-own, rotated by size, with UTC times.
+own, rotated by size, with UTC times, written on its own thread so logging never waits on the
+disk.
 
 ## A plugin in C++
 
