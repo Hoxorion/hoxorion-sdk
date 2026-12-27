@@ -1,0 +1,16 @@
+# Conventional Commits titles, and labels by type and size, on every pull request.
+name: Triage
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  triage:
+    uses: Hoxorion/.github/.github/workflows/triage.yml@master
+    permissions:
+      pull-requests: write
+      issues: write
