@@ -35,6 +35,8 @@
 
 #include <array>
 #include <cctype>
+#include <chrono>
+#include <unordered_map>
 #include <cstdlib>
 #include <atomic>
 #include <cstdint>
@@ -198,6 +200,44 @@ inline void error_literal(const char *text) noexcept {
 inline void warn(const std::string &text) { write(1, text); }
 inline void info(const std::string &text) { write(2, text); }
 inline void debug(const std::string &text) { write(3, text); }
+
+/// Writes `text` at `level`, at most once per `every` for the same `key`; the lines in between
+/// are counted, and the next one written says how many were held back. For what can repeat at
+/// every tick (a lost connection, a full queue) without flooding the log. Any thread.
+inline void throttled(Level level, const std::string &key, std::chrono::milliseconds every,
+                      const std::string &text) {
+    if (static_cast<uint32_t>(level) > detail::level().load()) return;
+    struct Seen {
+        std::chrono::steady_clock::time_point last;
+        uint64_t held;
+    };
+    static std::mutex lock;
+    static std::unordered_map<std::string, Seen> seen;
+    auto now = std::chrono::steady_clock::now();
+    uint64_t held = 0;
+    {
+        std::lock_guard<std::mutex> g(lock);
+        auto it = seen.find(key);
+        if (it != seen.end() && now - it->second.last < every) {
+            ++it->second.held;
+            return;
+        }
+        if (it != seen.end()) {
+            held = it->second.held;
+            it->second = Seen{now, 0};
+        } else {
+            if (seen.size() >= 1024) {
+                auto oldest = seen.begin();
+                for (auto i = seen.begin(); i != seen.end(); ++i)
+                    if (i->second.last < oldest->second.last) oldest = i;
+                seen.erase(oldest);
+            }
+            seen.emplace(key, Seen{now, 0});
+        }
+    }
+    write(static_cast<uint32_t>(level),
+          held ? text + " (" + std::to_string(held) + " more like it held back)" : text);
+}
 inline void apply_env(std::string_view plugin) {
     const char *raw = std::getenv("HOXORION_PLUGIN_LOG");
     if (!raw) return;
@@ -561,12 +601,71 @@ struct Plugin {
     virtual bool allow_event(std::string_view /* name */, const EventArgs &) { return true; }
 };
 
+/// How long a native may hold the script thread before it is reported as slow: while it
+/// runs, every script and every player waits. Zero stops the reports. The default is 50 ms,
+/// or HOXORION_PLUGIN_SLOW_NATIVE_MS (0 turns them off). A native is reported at most once a
+/// minute.
+namespace detail {
+inline std::atomic<int64_t> &slow_native_us() {
+    static std::atomic<int64_t> us{-1};
+    return us;
+}
+} // namespace detail
+inline void set_slow_native(std::chrono::microseconds limit) {
+    detail::slow_native_us() = limit.count() < 0 ? 0 : limit.count();
+}
+
+namespace detail {
+inline int64_t slow_native_limit() {
+    int64_t us = slow_native_us().load();
+    if (us >= 0) return us;
+    us = 50000;
+    if (const char *v = std::getenv("HOXORION_PLUGIN_SLOW_NATIVE_MS")) {
+        char *end = nullptr;
+        long long ms = std::strtoll(v, &end, 10);
+        if (end != v && ms >= 0) us = ms * 1000;
+    }
+    slow_native_us() = us;
+    return us;
+}
+
+/// Times a native until it goes out of scope, and reports it when it was slow, with where
+/// the script called it (the first line names the native).
+class Timed {
+public:
+    explicit Timed(HxAmx *raw) : raw_(raw), start_(std::chrono::steady_clock::now()) {}
+    Timed(const Timed &) = delete;
+    Timed &operator=(const Timed &) = delete;
+    ~Timed() {
+        try {
+            int64_t limit = slow_native_limit();
+            auto took = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start_);
+            if (limit == 0 || took.count() < limit) return;
+            auto at = Amx(raw_).caller();
+            std::string key = at.empty() ? std::string("a native") : at[0];
+            std::string text = "native held the script thread for " +
+                               std::to_string(took.count() / 1000) +
+                               " ms; slow work belongs on a thread of the plugin's own (Pool)";
+            for (size_t i = 0; i < at.size(); ++i) text += (i == 0 ? " - " : ", ") + at[i];
+            log::throttled(log::Level::Warn, key, std::chrono::minutes(1), text);
+        } catch (...) {
+        }
+    }
+
+private:
+    HxAmx *raw_;
+    std::chrono::steady_clock::time_point start_;
+};
+} // namespace detail
+
 /// A native, as HX_NATIVE takes it.
 using NativeImpl = HxCell (*)(Amx &, Args &);
 
 /// The C function the server calls for native `F`: builds the arguments and catches anything
 /// thrown, so the script sees a native that returned 0, not a dead server.
 template <NativeImpl F> HxCell native_shim(HxAmx *raw, const HxCell *params) noexcept {
+    detail::Timed timed(raw);
     try {
         Amx amx(raw);
         Args args(amx, params);
@@ -769,6 +868,7 @@ template <> struct native_of<HxCell (*)(Amx &, Args &)> {
 };
 
 template <class F> HxCell run_typed(HxAmx *raw, const HxCell *params, F &&body) noexcept {
+    Timed timed(raw);
     Amx amx(raw);
     try {
         Args args(amx, params);

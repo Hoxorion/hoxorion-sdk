@@ -44,8 +44,10 @@ the headers and the crate cannot drift apart without a test failing.
 | Calling scripts | Any public, with integers, floats, strings, arrays and `&` references written back; any native the script has, checked as the script's own call. |
 | Callbacks | Declared once, called typed, and written as a `forward` into the include. |
 | Events | The tick, players connecting and leaving, every callback the server raises, and a filter that can stop a player's text, command or dialog response. |
-| Threads | Work handed back to the script thread from any thread, now or after a delay; every task runs exactly once. |
-| Logging | The server's log under the plugin's name, from any thread; a file of the plugin's own, rotated by size, written on its own thread. |
+| Threads | A bounded pool of threads of the plugin's own, with keyed lanes that keep order; work handed back to the script thread, and a reply to the script that asked; every task runs exactly once. |
+| Timers | Once after a delay or again and again, on the script thread, cancellable. |
+| Handles and settings | Numbers a script keeps for values the plugin holds; settings from a `.env` file, the environment winning over it. |
+| Logging | The server's log under the plugin's name, from any thread; a file of the plugin's own, rotated by size, written on its own thread; lines that repeat, throttled. |
 | Diagnostics | The script file and line that called a native; a per-line debug hook; bug reports to Sentry; per-plugin timings in the server console. |
 | Includes | The `.inc` written from the plugin, or one kept by hand checked against it. |
 | Safety | Panics and exceptions caught at every entry point; a script handle kept past its call is refused, not followed. |
@@ -243,6 +245,31 @@ there), `c/examples` and `cpp/examples`.
 - **Its own state, from anywhere.** `Hello::with(|h| …)` reaches the plugin from a native;
   `Hello::post_with(|h| …)` hands it work from a thread of its own, run on the script thread.
 
+### Work off the script thread
+
+The same in the three languages: Rust (`work`, `timer`, `handles`, `config`), C++
+(`hoxorion/work.hpp`) and C (`hoxorion/work.h`).
+
+- **A pool of threads.** `Pool::new("mysql", 4, 256)` (C++ `Pool`, C `hx_pool_new`): a fixed
+  set of threads, each holding at most `capacity` jobs waiting; a job past that is refused,
+  not piled up. `run_keyed(key, job)` runs the jobs of one key (a player, a file) on one
+  thread, in the order given; `run_then(job, done)` hands the result to the script thread.
+  Dropping the pool runs what is queued, then ends its threads.
+- **A reply to the script that asked.** In a native, `amx.reply("OnQueryDone")` (C++
+  `Reply::to`, C `hx_reply_to`) names the script and a public of it; `reply.send(args)` from
+  any thread calls it at the next tick, with owned arguments. A script gone meanwhile is not
+  called.
+- **Timers.** `timer::every(interval, f)` and `timer::after(delay, f)` (C `hx_timer_every`,
+  `hx_timer_after`) run on the script thread until `cancel()`; the next run counts from the
+  end of the one before.
+- **Handles.** `HandleMap` (C `HxHandleMap`) gives a value a number a script keeps, from 1,
+  fitting a 32-bit cell; a removed one is not given again until every other has been.
+- **Settings.** `Config::for_plugin()` reads `plugins/<name>.env` (C++ `Config::load`, C
+  `hx_config_load`): `KEY=value`, comments, quotes; a variable in the environment wins.
+- **Slow natives, reported.** A native holding the script thread past 50 ms is logged with
+  where the script called it, at most once a minute (`set_slow_native`,
+  `HOXORION_PLUGIN_SLOW_NATIVE_MS`; in C, `hx_native_done` at the native's end).
+
 ### Logging
 
 - **The server's log**, from any thread, under the plugin's name: `log::info`, `warn`,
@@ -256,6 +283,9 @@ there), `c/examples` and `cpp/examples`.
   rotated copies are compressed. Any `log::Sink` the plugin adds hears every line too.
   C++: `log::to_file(path, rotate_at, keep)`; C: `hoxorion/log_file.h` (`hx_log_file_open`,
   `hx_log_to`).
+- **Lines that repeat, throttled.** `log::throttled(level, key, every, text)` (C
+  `hx_log_throttled`) writes at most once per `every` for a key, and the next line says how
+  many it held back.
 - **Its level from the environment.** `HOXORION_PLUGIN_LOG=mysql=debug,*=warn` sets a
   plugin's log level without rebuilding it (read at load in Rust; `log::apply_env` in C++).
 

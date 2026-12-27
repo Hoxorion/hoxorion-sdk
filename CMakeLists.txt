@@ -61,7 +61,14 @@ if(HOXORION_SDK_TESTS)
   target_link_libraries(hoxorion_test_cpp PRIVATE hoxorion::cpp Threads::Threads)
   add_test(NAME c COMMAND hoxorion_test_host $<TARGET_FILE:hoxorion_test_c> c)
   add_test(NAME cpp COMMAND hoxorion_test_host $<TARGET_FILE:hoxorion_test_cpp> cpp)
+  # work.h and work.hpp against a smallest server of their own (tests/fake_host.h).
+  add_executable(hoxorion_work_c tests/work_test.c)
+  target_link_libraries(hoxorion_work_c PRIVATE hoxorion::c Threads::Threads)
+  add_executable(hoxorion_work_cpp tests/work_test.cpp)
+  target_link_libraries(hoxorion_work_cpp PRIVATE hoxorion::cpp Threads::Threads)
+  add_test(NAME work_c COMMAND hoxorion_work_c)
+  add_test(NAME work_cpp COMMAND hoxorion_work_cpp)
   # A leak is a failure, and a sanitizer report stops the test.
-  set_tests_properties(c cpp PROPERTIES ENVIRONMENT
+  set_tests_properties(c cpp work_c work_cpp PROPERTIES ENVIRONMENT
     "ASAN_OPTIONS=detect_leaks=1:abort_on_error=0;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1;TSAN_OPTIONS=halt_on_error=1")
 endif()

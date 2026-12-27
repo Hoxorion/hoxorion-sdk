@@ -618,6 +618,201 @@ impl Value<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScriptId(pub i32);
 
+/// One argument a [`Reply`] carries: owned, so it can cross to another thread and back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Arg {
+    Int(Cell),
+    Float(f64),
+    Str(String),
+    Array(Vec<Cell>),
+}
+
+impl From<Cell> for Arg {
+    fn from(v: Cell) -> Self {
+        Arg::Int(v)
+    }
+}
+impl From<i32> for Arg {
+    fn from(v: i32) -> Self {
+        Arg::Int(Cell::from(v))
+    }
+}
+impl From<bool> for Arg {
+    fn from(v: bool) -> Self {
+        Arg::Int(Cell::from(v))
+    }
+}
+impl From<f64> for Arg {
+    fn from(v: f64) -> Self {
+        Arg::Float(v)
+    }
+}
+impl From<f32> for Arg {
+    fn from(v: f32) -> Self {
+        Arg::Float(f64::from(v))
+    }
+}
+impl From<String> for Arg {
+    fn from(v: String) -> Self {
+        Arg::Str(v)
+    }
+}
+impl From<&str> for Arg {
+    fn from(v: &str) -> Self {
+        Arg::Str(v.to_owned())
+    }
+}
+impl From<Vec<Cell>> for Arg {
+    fn from(v: Vec<Cell>) -> Self {
+        Arg::Array(v)
+    }
+}
+
+/// The script that called a native, and a public of it to call later, from any thread: the
+/// answer to work a native started and a thread of the plugin finishes.
+///
+/// ```ignore
+/// #[native("Query_Run")]
+/// fn query(amx: &Amx, sql: AmxStr) -> bool {
+///     let Some(reply) = amx.reply("OnQueryDone") else { return false };
+///     POOL.run(move || {
+///         let rows = run_query(sql.as_str());
+///         reply.send(vec![rows.into()]);
+///     })
+///     .is_ok()
+/// }
+/// ```
+///
+/// The public runs on the script thread at the next tick. A script that unloaded in the
+/// meantime is not called, and the reply is dropped.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    script: ScriptId,
+    public: String,
+}
+
+impl Reply {
+    /// The script the reply goes to.
+    pub fn script(&self) -> ScriptId {
+        self.script
+    }
+
+    /// The public it calls.
+    pub fn public(&self) -> &str {
+        &self.public
+    }
+
+    /// Calls the public with `args` at the next tick. Callable from any thread.
+    ///
+    /// `false` if the server takes no tasks (shutting down); nothing is called then.
+    pub fn send(self, args: Vec<Arg>) -> bool {
+        scripts::post(move || {
+            let Reply { script, public } = self;
+            let called = scripts::with(script, |amx| {
+                let mut values: Vec<Value<'_>> = args
+                    .iter()
+                    .map(|a| match a {
+                        Arg::Int(v) => Value::Int(*v),
+                        Arg::Float(v) => Value::Float(*v),
+                        Arg::Str(v) => Value::Str(v),
+                        Arg::Array(v) => Value::Array(v),
+                    })
+                    .collect();
+                if let Err(e) = amx.call_public(&public, &mut values) {
+                    log::warn(&format!("the reply to {public} could not be called: {e:?}"));
+                }
+            });
+            if called.is_none() {
+                log::debug(&format!("the reply to {public} found its script gone"));
+            }
+        })
+    }
+
+    /// Runs `f` with the script at the next tick, for a reply that does more than one call.
+    /// Callable from any thread. `false` if the server takes no tasks; `f` is not run, and
+    /// is not run either when the script unloaded in the meantime.
+    pub fn send_with(self, f: impl FnOnce(&Amx) + Send + 'static) -> bool {
+        let script = self.script;
+        scripts::post(move || {
+            scripts::with(script, f);
+        })
+    }
+}
+
+impl Amx {
+    /// A [`Reply`] to this script's public `public`, to call later from any thread. `None`
+    /// when the script cannot be named (a handle past its call).
+    pub fn reply(&self, public: &str) -> Option<Reply> {
+        Some(Reply {
+            script: self.id()?,
+            public: public.to_owned(),
+        })
+    }
+}
+
+// ── Slow natives ───────────────────────────────────────────────────────────
+
+/// Past this many microseconds a native is reported as slow; 0 reports none.
+static SLOW_NATIVE_MICROS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// How long a native may hold the script thread before it is reported as slow: while it
+/// runs, every script and every player waits. `None` stops the reports. The default is
+/// 50 ms, or `HOXORION_PLUGIN_SLOW_NATIVE_MS` (0 turns them off). A native is reported at
+/// most once a minute.
+pub fn set_slow_native(limit: Option<core::time::Duration>) {
+    let micros = limit.map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX - 1));
+    SLOW_NATIVE_MICROS.store(micros, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn slow_native_micros() -> u64 {
+    use std::sync::atomic::Ordering;
+    let set = SLOW_NATIVE_MICROS.load(Ordering::Relaxed);
+    if set != u64::MAX {
+        return set;
+    }
+    let from_env = std::env::var("HOXORION_PLUGIN_SLOW_NATIVE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(50_000, |ms| ms.saturating_mul(1000));
+    SLOW_NATIVE_MICROS.store(from_env, Ordering::Relaxed);
+    from_env
+}
+
+/// Times the native `name` until the guard drops, and reports it when it was slow. Used by
+/// the shims `hoxorion_plugin!` writes.
+#[doc(hidden)]
+pub fn time_native(name: &'static str) -> impl Drop {
+    struct Timed(&'static str, std::time::Instant);
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            let limit = slow_native_micros();
+            let took = self.1.elapsed();
+            if limit == 0 || took.as_micros() < u128::from(limit) {
+                return;
+            }
+            let mut text = format!(
+                "native {} held the script thread for {} ms; slow work belongs on a thread \
+                 of the plugin's own (work::Pool)",
+                self.0,
+                took.as_millis()
+            );
+            let at = script_location();
+            if !at.is_empty() {
+                text.push_str(" — ");
+                text.push_str(&at.join(", "));
+            }
+            log::throttled(
+                log::Level::Warn,
+                self.0,
+                core::time::Duration::from_secs(60),
+                &text,
+            );
+        }
+    }
+    Timed(name, std::time::Instant::now())
+}
+
 /// Reaching scripts outside a native, and handing work back to the script thread.
 pub mod scripts {
     use super::{Amx, ScriptId, host};
@@ -1497,6 +1692,61 @@ pub mod log {
         log(h.plugin().unwrap_or(u32::MAX), level, c.as_ptr());
     }
 
+    /// Keys [`throttled`] remembers at most; past it, the oldest are forgotten.
+    const THROTTLE_KEYS: usize = 1024;
+
+    /// When each key last wrote a line, and how many lines it held back since.
+    static THROTTLED: Mutex<Option<std::collections::HashMap<String, (std::time::Instant, u64)>>> =
+        Mutex::new(None);
+
+    /// Writes `text` at `level`, at most once per `every` for the same `key`; the lines in
+    /// between are counted, and the next one written says how many were held back. For what
+    /// can repeat at every tick (a lost connection, a full queue) without flooding the log.
+    ///
+    /// ```ignore
+    /// log::throttled(Level::Warn, "db", Duration::from_secs(30), "the database is unreachable");
+    /// ```
+    pub fn throttled(level: Level, key: &str, every: core::time::Duration, text: &str) {
+        if level as u32 > LEVEL.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let held = {
+            let mut map = lock(&THROTTLED);
+            let map = map.get_or_insert_with(std::collections::HashMap::new);
+            match map.get_mut(key) {
+                Some((last, held)) if now.duration_since(*last) < every => {
+                    *held += 1;
+                    return;
+                }
+                Some((last, held)) => {
+                    *last = now;
+                    std::mem::take(held)
+                }
+                None => {
+                    if map.len() >= THROTTLE_KEYS
+                        && let Some(oldest) = map
+                            .iter()
+                            .min_by_key(|(_, (last, _))| *last)
+                            .map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest);
+                    }
+                    map.insert(key.to_owned(), (now, 0));
+                    0
+                }
+            }
+        };
+        if held == 0 {
+            write(level as u32, text);
+        } else {
+            write(
+                level as u32,
+                &format!("{text} ({held} more like it held back)"),
+            );
+        }
+    }
+
     pub fn error(text: &str) {
         write(0, text);
     }
@@ -2221,5 +2471,109 @@ mod debug_hook_tests {
         assert!(script.step(crate::Registers::default()));
         assert!(server.logged("a debug hook panicked"));
         assert!(amx.remove_debug_hook(hook));
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod later_tests {
+    use super::*;
+    use crate::testing::Received;
+    use core::time::Duration;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_reply_calls_its_public_at_the_next_tick_from_another_thread() {
+        let server = crate::testing::Server::start();
+        unsafe { set_host(server.table()) };
+        let script = server.script(32);
+        script.answer("OnDone", |_| 1);
+        let reply = unsafe { Amx::from_raw(script.amx()) }
+            .reply("OnDone")
+            .unwrap();
+        std::thread::spawn(move || {
+            assert!(reply.send(vec![7.into(), "rows".into(), vec![1, 2].into()]));
+        })
+        .join()
+        .unwrap();
+        assert!(script.calls("OnDone").is_empty(), "not before the tick");
+        assert_eq!(server.tick(), 1);
+        assert_eq!(
+            script.calls("OnDone"),
+            vec![vec![
+                Received::Int(7),
+                Received::Text("rows".into()),
+                Received::Array(vec![1, 2])
+            ]]
+        );
+    }
+
+    #[test]
+    fn a_timer_repeats_until_cancelled_and_after_runs_once() {
+        let server = crate::testing::Server::start();
+        unsafe { set_host(server.table()) };
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&count);
+        let timer = crate::timer::every(Duration::ZERO, move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(2));
+            server.tick();
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        timer.cancel();
+        std::thread::sleep(Duration::from_millis(2));
+        server.tick();
+        assert_eq!(count.load(Ordering::Relaxed), 3, "cancelled, it stops");
+        assert_eq!(server.queued(), 0, "and leaves nothing queued");
+
+        let once = Arc::new(AtomicUsize::new(0));
+        let o = Arc::clone(&once);
+        let cancelled = crate::timer::after(Duration::ZERO, || panic!("never runs")).unwrap();
+        cancelled.cancel();
+        crate::timer::after(Duration::ZERO, move || {
+            o.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+        server.run_all();
+        assert_eq!(once.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_throttled_line_is_written_once_and_counts_what_it_held_back() {
+        let server = crate::testing::Server::start();
+        unsafe { set_host(server.table()) };
+        let every = Duration::from_millis(40);
+        for _ in 0..5 {
+            log::throttled(log::Level::Warn, "test-db", every, "db unreachable");
+        }
+        assert_eq!(
+            server
+                .logs()
+                .iter()
+                .filter(|(_, l)| l.contains("db unreachable"))
+                .count(),
+            1
+        );
+        std::thread::sleep(every);
+        log::throttled(log::Level::Warn, "test-db", every, "db unreachable");
+        assert!(server.logged("db unreachable (4 more like it held back)"));
+    }
+
+    #[test]
+    fn a_slow_native_is_reported() {
+        let server = crate::testing::Server::start();
+        unsafe { set_host(server.table()) };
+        set_slow_native(Some(Duration::from_millis(5)));
+        drop(time_native("Fast_Native"));
+        {
+            let _timed = time_native("Slow_Native");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        set_slow_native(Some(Duration::from_millis(50)));
+        assert!(!server.logged("Fast_Native"));
+        assert!(server.logged("native Slow_Native held the script thread for"));
     }
 }

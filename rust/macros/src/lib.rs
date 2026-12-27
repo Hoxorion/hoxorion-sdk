@@ -244,6 +244,9 @@ pub fn native(attr: TokenStream, item: TokenStream) -> TokenStream {
             // holding live borrows of the machine. Caught here, reported, and turned into 0 —
             // the script sees a native that failed, not a dead server.
             let __in_native = ::hoxorion_sdk::safe::enter_native(__amx);
+            // Dropped first, while the native is still marked as running, so a slow one is
+            // reported with where the script called it.
+            let __timed = ::hoxorion_sdk::safe::time_native(#name);
             let __result = ::hoxorion_sdk::safe::catch(|| {
                 let __handle = unsafe { ::hoxorion_sdk::safe::Amx::from_raw(__amx) };
                 let mut __args = unsafe { ::hoxorion_sdk::safe::Args::new(&__handle, __params) };

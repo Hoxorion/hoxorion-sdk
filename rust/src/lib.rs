@@ -58,6 +58,8 @@
 //! doing slow work on its own thread hands the result back with [`HostApi::post`], and the
 //! server runs it on that thread at its next tick.
 
+pub mod config;
+pub mod handles;
 pub mod include;
 pub mod log_file;
 #[cfg(feature = "sentry")]
@@ -65,15 +67,21 @@ pub mod report;
 pub mod safe;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod timer;
+pub mod work;
 
 /// Everything a plugin author needs, in one import.
 pub mod prelude {
     pub use crate::Cell;
+    pub use crate::config::Config;
+    pub use crate::handles::HandleMap;
     pub use crate::log_file::LogFile;
     pub use crate::safe::{
-        Amx, AmxArray, AmxBuf, AmxRef, AmxStr, Args, CallError, EventArg, Instance, LeaveReason,
-        Plugin, ScriptId, ToArg, Value, log, scripts,
+        Amx, AmxArray, AmxBuf, AmxRef, AmxStr, Arg, Args, CallError, EventArg, Instance,
+        LeaveReason, Plugin, Reply, ScriptId, ToArg, Value, log, scripts,
     };
+    pub use crate::timer;
+    pub use crate::work::Pool;
     pub use hoxorion_macros::{callback, hoxorion_plugin, native};
 }
 

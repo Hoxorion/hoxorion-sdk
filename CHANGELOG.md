@@ -5,6 +5,25 @@ All notable changes to the Hoxorion plugin SDK. The format follows
 [Semantic Versioning](https://semver.org/). The Rust crates `hoxorion-sdk` and
 `hoxorion-macros` and the C and C++ headers are released together, under one version.
 
+## [Unreleased]
+
+### Added
+
+- A bounded pool of threads of the plugin's own, with keyed lanes that run the jobs of one
+  key in order, and results handed back to the script thread: `work::Pool` in Rust, `Pool`
+  in C++, `HxPool` in C.
+- A reply to the script that called a native, called later from any thread with owned
+  arguments: `Amx::reply` and `Reply`, `Reply::to`, `hx_reply_to` and `hx_reply_send`.
+- Timers on the script thread, once or repeating, cancellable: `timer::after` and
+  `timer::every`, and `hx_timer_after`, `hx_timer_every` in C.
+- Handles for scripts: `HandleMap`, and `HxHandleMap` in C.
+- Settings from a `.env` file, the environment winning over it: `Config`, and `HxConfig`
+  in C.
+- Throttled logging: `log::throttled`, and `hx_log_throttled` in C.
+- Slow natives reported: a native that holds the script thread past 50 ms is logged with
+  where the script called it, at most once a minute (`set_slow_native`,
+  `HOXORION_PLUGIN_SLOW_NATIVE_MS`; `hx_native_done` in C).
+
 ## [0.1.0] - 2026-12-27
 
 The first release.
