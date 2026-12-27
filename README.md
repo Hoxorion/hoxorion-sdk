@@ -53,19 +53,38 @@ the headers and the crate cannot drift apart without a test failing.
 
 ## Installation
 
-**Rust.** The plugin is a `cdylib`:
+**Rust.** The SDK is on [crates.io](https://crates.io/crates/hoxorion-sdk). A plugin is a
+`cdylib`:
+
+```sh
+cargo new --lib my-plugin && cd my-plugin
+cargo add hoxorion-sdk
+cargo add hoxorion-sdk --dev --features testing
+```
 
 ```toml
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-hoxorion-sdk = "0.1"
+hoxorion-sdk = { version = "0.1", features = ["log"] }
+
+[dev-dependencies]
+hoxorion-sdk = { version = "0.1", features = ["testing"] }
 ```
 
-Optional features: `log` (a bridge for the `log` crate), `gzip` (rotated log files
-compressed), `sentry` (bug reports) and `testing` (the stand-in server, for
-`[dev-dependencies]`).
+The export macros come with it (`hoxorion-macros`, re-exported by the prelude): there is
+nothing else to add. Optional features:
+
+| Feature | What it adds |
+| --- | --- |
+| `log` | lines written through the `log` crate go to the server's log |
+| `gzip` | rotated copies of the plugin's log file kept as `.gz` |
+| `sentry` | panics and error lines sent to a Sentry project |
+| `testing` | a stand-in server, to load the plugin in `cargo test` |
+
+`cargo build --release` gives `target/release/libmy_plugin.so` (`my_plugin.dll` on Windows,
+`libmy_plugin.dylib` on macOS).
 
 **C and C++.** Add the headers to the include path, or with CMake:
 
