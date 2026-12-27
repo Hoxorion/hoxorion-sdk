@@ -440,3 +440,11 @@ Copyright © 2026 NullSablex and the Hoxorion contributors.
 
 Licensed under the [Apache License, Version 2.0](https://github.com/Hoxorion/hoxorion-sdk/blob/master/LICENSE).
 Third-party dependencies keep their own licenses and notices.
+
+<p align="center">
+  <a href="https://feitonobrasil.dev.br">
+    <img src="https://selo.feitonobrasil.dev.br/en/colorido/1x.svg" alt="Made in Brazil" height="56">
+  </a>
+  <br>
+  <sub>Seal by <a href="https://github.com/ctresb/feitonobrasil">Feito no Brasil</a></sub>
+</p>
