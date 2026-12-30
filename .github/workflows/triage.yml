@@ -1,9 +1,11 @@
-# Conventional Commits titles, and labels by type and size, on every pull request.
+# Conventional Commits titles and labels on every pull request; a label on every issue.
 name: Triage
 
 on:
   pull_request_target:
     types: [opened, edited, synchronize, reopened]
+  issues:
+    types: [opened]
 
 permissions:
   contents: read
